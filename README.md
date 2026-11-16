@@ -1,13 +1,46 @@
 # Codex WSL Proxy
 
-在 WSL 中运行本地代理，让 Codex 使用 Azure OpenAI 或 GitHub Copilot。Copilot 直连支持 GPT 和 Claude，并可通过 Usage Dashboard 查看用量。
+在 Windows 或 WSL 中运行本地代理，让 Codex 使用 Azure OpenAI 或 GitHub Copilot。Copilot 直连支持 GPT 和 Claude；WSL 部署还可通过 Usage Dashboard 查看用量。
 
 | 用途 | 默认地址 |
 | --- | --- |
 | Codex API Base URL | `http://127.0.0.1:17777/openai/v1` |
 | Usage Dashboard | [http://localhost:17779](http://localhost:17779) |
 
-## 安装代理
+## Windows 安装与自启动
+
+安装 Windows 版 Node.js 22 或更新版本（推荐 24）。在项目目录下，用日常使用 Codex 的 Windows 用户打开 PowerShell 执行，无需以管理员身份运行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows-startup.ps1
+```
+
+脚本默认使用 **Copilot 直连**：安装依赖，首次使用时提示 GitHub 授权，注册 `CodexProxy` 计划任务，并立即在后台启动。以后登录该 Windows 用户时自动启动，退出登录后停止；不依赖 WSL，也不会在尚未登录时运行。代理进程退出后等待 3 秒自动重启；手动停止或卸载任务时同时停止代理。企业账户安装时按实际类型追加 `-AccountType business` 或 `-AccountType enterprise`。
+
+Azure 用户先在 Windows 中执行 `az login`，然后安装：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows-startup.ps1 -Provider azure -AzureEndpoint https://YOUR_RESOURCE.openai.azure.com/openai/v1
+```
+
+配置保存在 `%LOCALAPPDATA%\codexproxy\CodexProxy\config.json`；可编辑其中的 `Environment` 设置上游、端口、超时等。重新运行安装脚本会保留这些设置，显式传入的参数会覆盖对应设置。项目移动或 Node 路径变化后，也应重新运行安装脚本。保留项目所在目录；若放在映射盘上，登录时该盘必须已连接。已有代理占用端口时先停止它，或安装时传入 `-Port 17778`，并同步修改 Codex 的 `base_url`。
+
+```powershell
+# 状态、上游连通性与日志（日志每次启动覆盖）
+Get-ScheduledTask -TaskName CodexProxy
+curl.exe --fail-with-body http://127.0.0.1:17777/readyz
+Get-Content "$env:LOCALAPPDATA\codexproxy\CodexProxy\stdout.log" -Tail 30
+Get-Content "$env:LOCALAPPDATA\codexproxy\CodexProxy\stderr.log" -Tail 30
+
+# 修改配置后重启，或手动停止 / 启动
+Stop-ScheduledTask -TaskName CodexProxy
+Start-ScheduledTask -TaskName CodexProxy
+
+# 卸载自启动并停止代理，保留配置、日志和登录凭据
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows-startup.ps1 -Uninstall
+```
+
+## WSL 安装代理
 
 需要启用 systemd 的 WSL 和 Node.js 24。以下命令在 WSL 中执行，登录命令使用项目所属的普通用户运行。
 
