@@ -17,6 +17,26 @@ function local(options) {
 }
 function complete(records) { return records.findLast(record => record.event === "request.completed"); }
 
+test("first text timing excludes SSE metadata and tool deltas; terminal output counts tool calls once", () => {
+  const { telemetry, records } = local();
+  telemetry.headers(200, { "content-type": "text/event-stream" });
+  for (const payload of [{ type: "response.created" }, { type: "response.function_call_arguments.delta", delta: "PRIVATE TOOL" },
+    { type: "response.output_text.delta", delta: "" }]) telemetry.chunk(`data: ${JSON.stringify(payload)}\n\n`);
+  telemetry.chunk('data: {"type":"response.completed","response":{"output":[{"type":"function_call"},{"type":"custom_tool_call"},{"type":"message"}]}}\n\n');
+  telemetry.finish();
+  assert.equal(complete(records).response.first_text_ms, null);
+  assert.equal(complete(records).response.tool_calls, 2);
+  for (const payload of [{ type: "response.output_text.delta", delta: "PRIVATE TEXT" }, { choices: [{ delta: { content: "PRIVATE TEXT" } }] }]) {
+    const stream = local(); stream.telemetry.headers(200, { "content-type": "text/event-stream" });
+    stream.telemetry.chunk(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`); stream.telemetry.finish();
+    assert.equal(typeof complete(stream.records).response.first_text_ms, "number");
+    assert.doesNotMatch(JSON.stringify(stream.records), /PRIVATE/);
+  }
+  const json = local(); json.telemetry.headers(200, { "content-type": "application/json" });
+  json.telemetry.chunk('{"choices":[{"message":{"content":"text"}}]}'); json.telemetry.finish();
+  assert.equal(complete(json.records).response.first_text_ms, null);
+});
+
 test("upstream provider defaults to Azure and accepts a GitHub Copilot bridge URL", () => {
   assert.equal(loadConfig({}).upstreamProvider, "azure");
   assert.equal(loadConfig({}).upstreamBaseUrl, "https://pmagent2.openai.azure.com/openai/v1");
@@ -41,6 +61,29 @@ test("request telemetry labels the selected upstream provider", () => {
   const { telemetry, records } = local({ provider: "github-copilot" });
   telemetry.finish();
   assert.equal(complete(records).provider, "github-copilot");
+});
+
+test("caller app comes from inbound markers independently of the upstream and raw headers stay private", () => {
+  const cases = [
+    [{ originator: "codex_cli_rs" }, "codex", "originator"],
+    [{ originator: "Codex Desktop" }, "codex", "originator"],
+    [{ "user-agent": "codex_vscode/1.0 PRIVATE_MACHINE" }, "codex", "user_agent"],
+    [{ "user-agent": "GitHubCopilotChat/0.53.0 PRIVATE_MACHINE" }, "github-copilot", "user_agent"],
+    [{ "editor-plugin-version": "copilot-chat/0.53.0" }, "github-copilot", "editor_plugin"],
+    [{ "x-codexproxy-client-app": "github-copilot", originator: "codex_cli_rs" }, "github-copilot", "explicit_header"],
+    [{ "x-codexproxy-client-app": "PRIVATE_HEADER", "user-agent": "VSCode/1.0" }, "unknown", "unknown"],
+    [{ session_id: "12345678-1234-1234-1234-123456789012" }, "unknown", "unknown"],
+    [{}, "unknown", "unknown"]
+  ];
+  for (const provider of ["azure", "github-copilot"]) for (const [headers, app, source] of cases) {
+    const { logger, records } = collector();
+    const telemetry = createTelemetry({ method: "POST", url: "/openai/v1/responses", headers }, logger, { provider });
+    telemetry.finish();
+    const result = complete(records);
+    assert.equal(result.client_app, app); assert.equal(result.client_app_source, source);
+    assert.equal(result.provider, provider); assert.equal(result.provider_source, "config");
+    assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
+  }
 });
 
 test("harness correlation only logs UUID headers and hashes conversation keys", () => {
@@ -201,12 +244,13 @@ test("telemetry sink failure cannot break forwarding", () => {
 });
 
 test("real HTTP proxy keeps request, response bytes and headers, records usage and requested/effective reasoning", async t => {
-  let forwarded;
+  let forwarded, forwardedHeaders;
   const body = `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage } })}\n\n`;
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     forwarded = JSON.parse(Buffer.concat(chunks));
+    forwardedHeaders = req.headers;
     res.writeHead(200, { "content-type": "text/event-stream", "x-ratelimit-remaining-tokens": "999999" });
     res.write(body.slice(0, 41)); res.end(body.slice(41));
   });
@@ -220,11 +264,14 @@ test("real HTTP proxy keeps request, response bytes and headers, records usage a
     await new Promise(resolve => upstream.close(resolve));
   });
   const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1/responses`, { method: "POST",
-    body: JSON.stringify({ model: "gpt-6-astra", reasoning: { effort: "ultra" }, input: "PRIVATE PROMPT" }), headers: { "content-type": "application/json" } });
+    body: JSON.stringify({ model: "gpt-6-astra", reasoning: { effort: "ultra" }, input: "PRIVATE PROMPT" }),
+    headers: { "content-type": "application/json", "x-codexproxy-client-app": "github-copilot" } });
   assert.equal(await response.text(), body);
   assert.equal(response.headers.get("x-ratelimit-remaining-tokens"), "999999");
   assert.equal(forwarded.reasoning.effort, "high");
   const result = complete(sink.records);
+  assert.equal(result.client_app, "github-copilot"); assert.equal(result.provider, "azure");
+  assert.equal(forwardedHeaders["x-codexproxy-client-app"], undefined);
   assert.equal(result.request.requested_reasoning_effort, "ultra");
   assert.equal(result.request.reasoning_effort, "high");
   assert.deepEqual(result.response.usage, summarizeUsage(usage));

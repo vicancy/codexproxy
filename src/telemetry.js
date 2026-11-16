@@ -88,9 +88,27 @@ function summarizeRequestShape(payload) {
   };
 }
 
+function identifyClient(headers = {}) {
+  const value = name => typeof headers[name] === "string" ? headers[name].trim() : "";
+  const explicit = value("x-codexproxy-client-app").toLowerCase();
+  if (["codex", "github-copilot"].includes(explicit)) return { client_app: explicit, client_app_source: "explicit_header" };
+  if (/^codex(?:$|[ _/-])/i.test(value("originator"))) return { client_app: "codex", client_app_source: "originator" };
+  const agent = value("user-agent");
+  if (/^codex(?:$|[ _/-])/i.test(agent)) return { client_app: "codex", client_app_source: "user_agent" };
+  if (/^(?:GitHubCopilot(?:Chat)?|copilot(?:-chat)?)(?:\/|$)/i.test(agent)) {
+    return { client_app: "github-copilot", client_app_source: "user_agent" };
+  }
+  if (/^(?:github[.-])?copilot(?:-chat)?\//i.test(value("editor-plugin-version"))) {
+    return { client_app: "github-copilot", client_app_source: "editor_plugin" };
+  }
+  return { client_app: "unknown", client_app_source: "unknown" };
+}
+
 export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provider = "azure", transport } = {}) {
   const started = performance.now();
-  const common = { provider, request_id: randomUUID(), started_at: new Date().toISOString(), method: req.method,
+  // Identify the caller before upstream adapters rewrite client headers. Never retain raw headers.
+  const common = { ...identifyClient(req.headers), provider, provider_source: "config",
+    request_id: randomUUID(), started_at: new Date().toISOString(), method: req.method,
     path: req.url.split("?")[0], ...(transport ? { transport } : {}),
     client_session_id: uuid(req.headers?.session_id ?? req.headers?.["x-codex-session-id"]),
     client_request_id: uuid(req.headers?.["x-client-request-id"] ?? req.headers?.["x-request-id"]) };
@@ -98,7 +116,7 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
     max_output_tokens: null, max_completion_tokens: null, max_tokens: null, input_items: null, tool_count: null,
     body_bytes: 0, forwarded_body_bytes: 0, metadata_status: "not_observed" };
   const response = { status_code: null, model: null, response_id: null, status: null, bytes: 0,
-    headers_ms: null, first_byte_ms: null, rate_limits: {}, usage: null, error: null,
+    headers_ms: null, first_byte_ms: null, first_text_ms: null, tool_calls: null, rate_limits: {}, usage: null, error: null,
     content_type: null, event_counts: {}, observation: "not_started" };
   let requestShape = null, forwardedShape = null, requestDiagnostics = null;
   let stage = "request", originalHash = null, forwardedHash = null, clientStatus = null;
@@ -133,8 +151,8 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
       ? inspectRequest(payload) : null;
     if (body !== undefined) originalHash = forwardedHash = hash(body);
   }
-  function forwardedPayload(payload, bytes, body) {
-    request.reasoning_effort = effort(payload?.reasoning?.effort ?? payload?.reasoning_effort);
+  function forwardedPayload(payload, bytes, body, effectiveEffort) {
+    request.reasoning_effort = effort(effectiveEffort ?? payload?.reasoning?.effort ?? payload?.reasoning_effort);
     request.forwarded_body_bytes = bytes;
     forwardedShape = provider === "github-copilot" ? summarizeRequestShape(payload) : null;
     if (body !== undefined) forwardedHash = hash(body);
@@ -159,6 +177,11 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
   function observePayload(payload, eventName) {
     if (!payload || typeof payload !== "object") return;
     const event = payload.type ?? eventName;
+    // Measure the first nonempty visible text delta, not SSE headers/created events.
+    // Non-streaming bodies have no observable first-token time and remain unknown.
+    const textDelta = event === "response.output_text.delta" && typeof payload.delta === "string" && payload.delta.length > 0;
+    const chatText = Array.isArray(payload.choices) && payload.choices.some(choice => typeof choice.delta?.content === "string" && choice.delta.content.length > 0);
+    if (parser?.sse && response.first_text_ms === null && (textDelta || chatText)) response.first_text_ms = Math.round(performance.now() - started);
     const knownEvents = ["response.created", "response.in_progress", "response.completed", "response.failed",
       "response.incomplete", "response.cancelled", "response.output_item.added", "response.output_item.done",
       "response.output_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "error"];
@@ -169,6 +192,12 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
     response.response_id = identifier(value.id) ?? response.response_id;
     response.status = identifier(value.status) ?? response.status;
     response.usage = summarizeUsage(value.usage) ?? response.usage;
+    // Terminal output is authoritative: message IDs/delta events are not tool invocations.
+    if (Array.isArray(value.output) && (event === "response.completed" || !parser?.sse)) {
+      response.tool_calls = value.output.filter(item => ["function_call", "custom_tool_call"].includes(item?.type)).length;
+    } else if (!parser?.sse && Array.isArray(value.choices)) {
+      response.tool_calls = value.choices.reduce((n, choice) => n + (Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls.length : 0), 0);
+    }
     const error = value.error ?? (event === "error" || (typeof payload.code === "string" && typeof payload.message === "string") ? payload : null);
     if (error) response.error = summarizeError(error);
     if (["response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"].includes(event)) {

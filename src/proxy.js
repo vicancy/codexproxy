@@ -3,6 +3,7 @@ import { URL } from "node:url";
 import { request as undiciRequest } from "undici";
 import { CredentialUnavailableError } from "./auth.js";
 import { normalizeResponseMessageIds } from "./response-stream.js";
+import { adaptClaudeRequest, adaptClaudeUpstream, ClaudeRequestError, isClaudeModel } from "./claude.js";
 import { createTelemetry } from "./telemetry.js";
 import { adaptCopilotResponses } from "./copilot.js";
 import { once } from "node:events";
@@ -12,6 +13,7 @@ function normalizeUpstreamHeaders(incomingHeaders, token) {
   delete headers.host;
   delete headers.authorization;
   delete headers["api-key"];
+  delete headers["x-codexproxy-client-app"];
   // Undici determines framing for both streamed and rewritten bodies.
   delete headers["transfer-encoding"];
   if (token) {
@@ -79,7 +81,7 @@ async function prepareRequestBody(req, config, telemetry) {
     const inspect = req.method === "POST" && ["/openai/v1/responses", "/openai/v1/chat/completions"].includes(pathname)
       && (req.headers["content-type"] ?? "application/json").includes("json")
       && (!req.headers["content-encoding"] || req.headers["content-encoding"] === "identity");
-    return hasBody ? telemetry.observeRequest(req, inspect) : undefined;
+    return { body: hasBody ? telemetry.observeRequest(req, inspect) : undefined };
   }
 
   const contentType = (req.headers["content-type"] ?? "application/json").split(";")[0].trim().toLowerCase();
@@ -131,16 +133,18 @@ async function prepareRequestBody(req, config, telemetry) {
     payload.reasoning_effort = "high";
     changes.push({ action: "sticky_high", path: "reasoning_effort" });
   }
+  let claude;
   if (native && pathname === "/openai/v1/responses") {
-    const adapted = adaptCopilotResponses(payload);
+    const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload) : adaptCopilotResponses(payload);
+    if (isClaudeModel(payload.model)) claude = adapted;
     payload = adapted.payload;
     changes.push(...adapted.changes);
   }
   const rewritten = sticky || changes.length ? Buffer.from(JSON.stringify(payload)) : body;
-  telemetry.forwardedPayload(payload, rewritten.length, rewritten);
+  telemetry.forwardedPayload(payload, rewritten.length, rewritten, claude?.effort);
   if (native && rewritten.length > limit) throw tooLarge();
   telemetry.prepared(changes);
-  return rewritten;
+  return { body: rewritten, claude };
 }
 
 export function createProxyServer({ config, tokenManager, copilotClient, logger = console, requestImpl = undiciRequest }) {
@@ -195,7 +199,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         throw new RequestBodyError(405, "Method not supported for this native Copilot endpoint");
       }
       const upstreamUrl = getUpstreamUrl(req.url, config);
-      const body = await prepareRequestBody(req, config, telemetry);
+      const { body, claude } = await prepareRequestBody(req, config, telemetry);
       telemetry.stage("authentication");
       const token = tokenManager
         ? await tokenManager.getAccessToken()
@@ -215,11 +219,13 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
       let upstream;
       if (copilotClient) {
         const payload = Buffer.isBuffer(body) ? JSON.parse(body.toString("utf8")) : null;
-        upstream = await copilotClient.request(req.url, { ...options,
+        upstream = await copilotClient.request(claude ? "/v1/messages" : req.url, { ...options,
           stream: payload?.stream === true,
-          hasImages: Array.isArray(payload?.input) && payload.input.some(item =>
-            Array.isArray(item?.content) && item.content.some(part => part?.type === "input_image"))
+          hasImages: claude ? payload.messages.some(item => item.content.some(part => part.type === "image" || part.type === "document" || part.type === "tool_result" && part.content.some(p => p.type === "image")))
+            : Array.isArray(payload?.input) && payload.input.some(item =>
+              Array.isArray(item?.content) && item.content.some(part => part?.type === "input_image"))
         }, telemetry);
+        if (claude) upstream = await adaptClaudeUpstream(upstream, claude);
       } else {
         telemetry.stage("upstream_headers");
         upstream = await requestImpl(upstreamUrl, options);
@@ -260,7 +266,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         return;
       }
 
-      if (error instanceof RequestBodyError) {
+      if (error instanceof RequestBodyError || error instanceof ClaudeRequestError) {
         telemetry?.localStatus(error.statusCode);
         telemetry?.finish("request_error", error);
         req.resume();

@@ -11,6 +11,7 @@ import { adaptCopilotResponses, createCopilotClient } from "../src/copilot.js";
 import { loadConfig } from "../src/config.js";
 import { createProxyServer } from "../src/proxy.js";
 import { inspectRequest } from "../src/request-diagnostics.js";
+import { adaptClaudeRequest, claudeResponse } from "../src/claude.js";
 
 const quiet = { info() {}, error() {} };
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
@@ -138,6 +139,25 @@ test("Astra adaptation is surgical and never strips encrypted history or tool re
   assert.doesNotMatch(JSON.stringify(result.changes), /PRIVATE/);
 });
 
+test("GPT can continue current and legacy Claude tool history without forwarding Claude signatures", () => {
+  const custom = { type: "custom", name: "exec" };
+  const adaptation = adaptClaudeRequest({ model: "claude-opus-5.5", input: "hi", tools: [custom] });
+  const output = claudeResponse({ type: "message", id: "m1", model: "claude-opus-5-5", stop_reason: "tool_use", content: [
+    { type: "thinking", thinking: "PRIVATE thought", signature: "PRIVATE_SIG" },
+    { type: "tool_use", id: "toolu_test", name: adaptation.payload.tools[0].name, input: { input: "PRIVATE args" } }
+  ] }, adaptation.toolMap).output;
+  const nativeReasoning = { type: "reasoning", encrypted_content: "PRIVATE_OPENAI_REASONING" };
+  const result = { type: "custom_tool_call_output", call_id: "toolu_test", output: "PRIVATE result" };
+  for (const call of [output[1], { ...output[1], id: output[1].id.replace(/^ctc_/, "fc_") }]) {
+    const payload = { model: "gpt-6-astra", input: [{ role: "user", content: "Continue" }, nativeReasoning, output[0], call, result] };
+    const copy = structuredClone(payload);
+    const adapted = adaptCopilotResponses(payload);
+    assert.deepEqual(adapted.payload.input, [payload.input[0], nativeReasoning, output[1], result]);
+    assert.deepEqual(payload, copy);
+    assert.doesNotMatch(JSON.stringify(adapted.changes), /PRIVATE/);
+  }
+});
+
 test("request audits identify harness call/output inconsistencies without exposing IDs or arguments", () => {
   const diagnostics = inspectRequest({ input: [
     { type: "reasoning", encrypted_content: "PRIVATE" },
@@ -215,12 +235,14 @@ test("native proxy correlates unmodified SSE, usage, adaptation, headers and red
   const body = JSON.stringify({ model: "gpt-6-astra", stream: true, input: "PRIVATE_PROMPT",
     service_tier: "fast", reasoning: { effort: "xhigh" } });
   const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1/responses`, {
-    method: "POST", headers: { "content-type": "application/json", cookie: "PRIVATE_COOKIE" }, body
+    method: "POST", headers: { "content-type": "application/json", cookie: "PRIVATE_COOKIE", originator: "codex_cli_rs" }, body
   });
   assert.equal(await response.text(), responseBody);
   const completed = records.findLast(record => record.event === "request.completed");
   assert.equal(response.headers.get("x-codexproxy-request-id"), completed.request_id);
   assert.equal(completed.transport, "direct");
+  assert.equal(completed.client_app, "codex"); assert.equal(completed.provider, "github-copilot");
+  assert.match(captured[0].headers["user-agent"], /^GitHubCopilotChat\//);
   assert.equal(completed.response.usage.total_tokens, 130);
   assert.equal(completed.response.usage.cached_input_tokens, 100);
   assert.equal(completed.response.usage.reasoning_output_tokens, 3);

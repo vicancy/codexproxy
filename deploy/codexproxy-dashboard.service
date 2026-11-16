@@ -1,0 +1,24 @@
+[Unit]
+Description=Codexproxy local usage dashboard
+After=network.target
+
+[Service]
+Type=simple
+User=__PROJECT_OWNER__
+Group=__PROJECT_GROUP__
+SupplementaryGroups=systemd-journal
+WorkingDirectory=__PROJECT_DIR__
+Environment=HOME=__PROJECT_HOME__
+Environment=DASHBOARD_PORT=17779
+EnvironmentFile=-/etc/default/codexproxy-dashboard
+ExecStart="__NODE_BIN__" "__PROJECT_DIR__/scripts/dashboard.mjs"
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

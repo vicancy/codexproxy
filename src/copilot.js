@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { request as undiciRequest } from "undici";
 import { copilotClientHeaders } from "./copilot-auth.js";
+import { isClaudeReasoning } from "./claude.js";
 
 export function adaptCopilotResponses(payload) {
   const changes = [];
@@ -19,8 +20,23 @@ export function adaptCopilotResponses(payload) {
       changes.push({ action: "omit_unsupported_parameter", path: "include.logprobs" });
     }
   }
-  // Preserve history, tool arguments and encrypted reasoning verbatim. A generic
-  // 400 is not sufficient evidence to delete context or replay a paid request.
+  if (Array.isArray(result.input)) {
+    result.input = result.input.flatMap((item, index) => {
+      // Our Claude envelope is not OpenAI encrypted reasoning. Keep all other
+      // reasoning and visible history unchanged when switching back to GPT.
+      if (isClaudeReasoning(item)) {
+        changes.push({ action: "omit_incompatible_reasoning", path: `input.${index}` });
+        return [];
+      }
+      // Older proxy versions used function IDs for Claude custom tool calls.
+      if (item?.type === "custom_tool_call" && /^fc_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.id ?? "") && item.call_id?.startsWith("toolu_")) {
+        changes.push({ action: "repair_claude_custom_tool_id", path: `input.${index}.id` });
+        return [{ ...item, id: item.id.replace(/^fc_/, "ctc_") }];
+      }
+      return [item];
+    });
+  }
+  // A generic 400 is not sufficient evidence to delete context or replay a paid request.
   return { payload: result, changes };
 }
 
@@ -47,6 +63,7 @@ export function createCopilotClient({ config, tokenManager, requestImpl = undici
         "openai-intent": "conversation-panel",
         "x-vscode-user-agent-library-version": "electron-fetch",
         "x-request-id": upstreamRequestId,
+        ...(suffix === "/v1/messages" ? { "anthropic-version": "2023-06-01" } : {}),
         ...(options.method === "POST" ? { "x-initiator": "agent" } : {}),
         ...(options.hasImages ? { "copilot-vision-request": "true" } : {})
       };

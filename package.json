@@ -9,6 +9,7 @@
     "start": "node src/index.js",
     "test": "node --test",
     "usage": "node scripts/usage-report.mjs",
+    "dashboard": "node scripts/dashboard.mjs",
     "copilot:login": "node scripts/copilot-login.mjs",
     "copilot:verify": "node scripts/verify-copilot.mjs"
   },

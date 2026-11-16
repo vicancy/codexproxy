@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codexproxy · Session cost review</title>
+  <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/insights.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Codexproxy home"><span class="mark">c<span>↗</span></span><span>codexproxy<small>USAGE OBSERVATORY</small></span></a>
+    <div class="nav-label">WORKSPACE</div>
+    <nav aria-label="Main navigation">
+      <button data-view="overview" class="active"><span>◫</span> Session cost review</button>
+      <button data-view="comparison"><span>⇄</span> Task comparison</button>
+      <button data-view="effort"><span>≍</span> Thinking levels</button>
+      <button data-view="insights"><span>↗</span> Charts</button>
+      <button data-view="sessions"><span>▤</span> Sessions</button>
+      <button data-view="models"><span>◇</span> Models</button>
+      <button data-view="requests"><span>≋</span> Requests</button>
+      <button data-view="settings"><span>⚙</span> Pricing</button>
+      <button data-view="guide"><span>ⓘ</span> Metric guide</button>
+    </nav>
+    <div class="sidebar-bottom"><span class="live-dot"></span> WSL · LOCAL DATA<small>Your data stays local<br>Refreshes every 10 seconds</small></div>
+  </aside>
+  <main>
+    <header><div><div class="eyebrow">MODEL INTELLIGENCE / YOUR WORKSPACE</div><h1 id="title">Session cost review</h1><p id="subtitle">Find expensive sessions, inspect the evidence, decide what to change.</p></div><div class="header-actions"><span id="connection" class="status">Connecting</span><button id="refresh" class="button">↻ Refresh</button></div></header>
+    <section class="filters" aria-label="Filters"><div class="filter-group"><label>Time range<select id="range"><option value="1h">Last hour</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All collected data</option></select></label><label>Client app<select id="client-app"><option value="">All apps</option></select></label><label>Provider<select id="provider"><option value="">All providers</option></select></label><label>Remote model<select id="model"><option value="">All models</option></select></label></div><span id="updated" class="muted">Waiting for log data…</span></section>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <div id="content" aria-live="polite"><div class="empty">Reading WSL proxy data…</div></div>
+    <footer><span>CODEXPROXY / LOCAL OBSERVABILITY</span><span>Upstream token usage · Estimated cost · Browser time zone</span></footer>
+  </main>
+  <dialog id="detail"><button id="close-detail" class="button">Close</button><div id="detail-content"></div></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

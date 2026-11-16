@@ -13,7 +13,7 @@
 | Copilot 原生直连 | `UPSTREAM_PROVIDER=github-copilot`、`COPILOT_TRANSPORT=direct` | codexproxy 管理 GitHub 登录及 Copilot token，无需 bridge 或 Azure CLI | `POST /responses`、`GET /models` |
 | Copilot 社区 bridge | `UPSTREAM_PROVIDER=github-copilot`、`COPILOT_TRANSPORT=bridge` | 独立 bridge 服务及本机 API key | 转发至 bridge，由其提供接口 |
 
-三种方式都保留 Codex 的 base URL `http://127.0.0.1:17777/openai/v1`。未设置 `COPILOT_TRANSPORT` 时使用 bridge，以兼容已有配置。原生接入没有迁移 bridge 的 Anthropic Messages、Chat Completions 或自动裁剪历史功能。
+三种方式都保留 Codex 的 base URL `http://127.0.0.1:17777/openai/v1`。未设置 `COPILOT_TRANSPORT` 时使用 bridge，以兼容已有配置。原生接入对外提供 Responses；Claude 请求会转换到上游 Messages 接口，GPT 请求保持原路径。Opus 的模型选择、支持范围和限制见 [Claude 接入](docs/claude.md)。原生模式不对外提供 Chat Completions 或自动裁剪历史功能。
 
 ### 本次更新（2026-10-19）
 
@@ -430,7 +430,7 @@ wsl -d Ubuntu -u root -- bash /home/vicancy/codexproxy/scripts/install-systemd-s
 
 ## 8. 每次请求的 token 与限流诊断
 
-代理会输出结构化 JSON 到 systemd journal：`request.started`、`response.headers`、`request.completed` 通过同一个 `request_id` 关联，并标记当前 `provider`（`azure` 或 `github-copilot`）。时间戳为 UTC。
+代理会输出结构化 JSON 到 systemd journal：`request.started`、`response.headers`、`request.completed` 通过同一个 `request_id` 关联。`client_app` 记录调用来源（`codex`、`github-copilot` 或 `unknown`），`provider` 独立记录上游服务（`azure` 或 `github-copilot`）。客户端标识不明确时，可在调用 App 中配置请求头 `x-codexproxy-client-app: codex` 或 `x-codexproxy-client-app: github-copilot`。时间戳为 UTC。
 
 原生 Copilot 还记录 `transport=direct`、`request.prepared`、每次 `upstream.request` / `upstream.response`。返回给客户端的 `x-codexproxy-request-id` 可定位整条链路。原始/转发请求的 SHA-256 可判断同一请求是否重复及适配是否修改了请求，但不是提示词正文；结构摘要不记录文本、工具参数或加密内容。
 
@@ -505,3 +505,9 @@ npm run copilot:verify
 ```
 
 该命令读取私有登录文件，在临时端口启动原生代理，检查模型目录、function/custom 工具调用、工具结果续接、流式完成及实际 usage，结束后关闭临时代理。它不修改当前服务配置，不代表已经验证了 bridge 的其他协议或任意模型。原生实现参考 `copilot-proxy-api@0.10.32`；许可说明见 `THIRD-PARTY-NOTICES`。
+
+## 10. 本机 Usage Dashboard
+
+在 WSL 使用 Node.js 24 执行 `npm run dashboard`，Windows 浏览器打开 **http://localhost:17779**。页面展示上游返回模型、input/output/cache/reasoning tokens、请求延迟和错误、会话分析、结果标记及按自定义单价估算的消耗。它独立读取代理 journal 并保存到本地 SQLite，兼容 direct / bridge，不改变转发流程。
+
+设置 `DASHBOARD_CODEX_HOME=/mnt/c/Users/你的用户名/.codex` 可关联本机会话名称和用户轮次。长期运行可执行 `sudo bash scripts/install-dashboard-service.sh`。费用缺少单价时显示未知；请求成功不自动算任务解决。安装、指标口径及数据范围见 [Dashboard 文档](docs/dashboard.md)。
