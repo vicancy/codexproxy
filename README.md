@@ -2,7 +2,7 @@
 
 这个项目在 WSL 中提供一个本地代理：
 - 对外提供 OpenAI 兼容路径：`http://127.0.0.1:17777/openai/v1`
-- 对上游转发到 Azure OpenAI：`https://pmagent2.openai.azure.com/openai/v1`
+- 对上游转发到 Azure OpenAI：`https://pmagent2.openai.azure.com/openai/v1`（默认），可通过路由文件 `/etc/codexproxy/model-routes.json` 按模型转发到其他 endpoint
 - 认证使用 `DefaultAzureCredential`（Entra ID），不依赖 API Key
 
 ## 1. 前提条件
@@ -97,6 +97,50 @@ sudo systemctl restart codexproxy.service
 ```bash
 curl -sS http://127.0.0.1:17777/healthz
 curl -sS -w '\nHTTP_STATUS=%{http_code}\n' http://127.0.0.1:17777/readyz
+```
+
+### 按模型转发到不同 Endpoint（路由文件）
+
+默认所有请求都发往 `UPSTREAM_AOAI_BASE_URL`。如需让某些模型走其他 Azure 资源，编辑路由文件 `/etc/codexproxy/model-routes.json`（路径可用环境变量 `MODEL_ROUTES_FILE` 修改，示例见 `deploy/model-routes.example.json`）：
+
+```json
+{
+  "routes": [
+    {
+      "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+      "baseUrl": "https://financev2.services.ai.azure.com"
+    }
+  ]
+}
+```
+
+规则：
+- 按请求体（JSON）中的 `model` 字段匹配，不区分大小写；未列出的模型、非 JSON 请求、`GET`（如 `/models`）都走默认 endpoint
+- `baseUrl` 只写资源域名时自动补 `/openai/v1`；也可以写完整的 `.../openai/v1`
+- 所有 endpoint 共用同一个 `AZURE_OPENAI_SCOPE` 和 `DefaultAzureCredential` token，WSL 登录身份需要在每个目标资源上有 `Cognitive Services OpenAI User`（或更高）权限
+- 模型名必须与目标资源上的 deployment 名一致
+- 文件不存在或 `routes` 为空时，代理行为与之前完全相同（请求体流式透传，不做缓冲）
+- 配置了路由时，JSON 请求体会先完整读入内存以解析 `model`，再原样转发（压缩请求体只用于解析，转发的仍是原始字节）
+
+生效方式：
+- **修改文件后自动生效，无需重启服务**。代理在每个请求前检查文件是否变化，变化时重新加载并记录日志 `Model routes reloaded`
+- 运行中改出了非法内容（JSON 语法错误、重复模型名等）时，记录 `Model routes reload failed; keeping previous routes` 并继续使用上一份有效配置；修正文件后再次自动加载
+- 服务启动时文件非法会直接启动失败，原因可在 `journalctl` 中看到
+
+启动日志 `Codex proxy listening` 会打印生效的 `modelRoutes`，每条请求日志包含 `model` 和实际 `upstream`：
+
+```bash
+journalctl -u codexproxy.service -n 50 --no-pager -o cat | grep -E 'listening|Model routes|financev2'
+```
+
+验证路由：
+
+```bash
+for m in gpt-6.2-sol gpt-6.2-astra; do
+  curl -sS -o /dev/null -w "$m HTTP=%{http_code}\n" http://127.0.0.1:17777/openai/v1/responses \
+    -H 'content-type: application/json' \
+    -d "{\"model\":\"$m\",\"input\":\"ping\",\"max_output_tokens\":32}"
+done
 ```
 
 ## 5. 怎么看错误日志（重点）
@@ -194,4 +238,5 @@ sudo systemctl restart codexproxy.service
 - 环境变量示例：`/root/codexproxy/deploy/codexproxy.env.example`
 - 安装脚本：`/root/codexproxy/scripts/install-systemd-service.sh`
 - 实际生效的环境变量：`/etc/default/codexproxy`
+- 模型路由文件：`/etc/codexproxy/model-routes.json`（示例：`/root/codexproxy/deploy/model-routes.example.json`）
 - systemd unit：`/etc/systemd/system/codexproxy.service`

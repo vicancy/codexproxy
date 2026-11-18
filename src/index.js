@@ -2,6 +2,7 @@ import { DefaultAzureCredential } from "@azure/identity";
 import { loadConfig } from "./config.js";
 import { TokenManager } from "./auth.js";
 import { createProxyServer } from "./proxy.js";
+import { ModelRouteTable } from "./routes.js";
 
 const config = loadConfig();
 
@@ -22,7 +23,9 @@ const tokenManager = new TokenManager({
   logger
 });
 
-const server = createProxyServer({ config, tokenManager, logger });
+const routeTable = new ModelRouteTable({ filePath: config.modelRoutesFile, logger }).init();
+
+const server = createProxyServer({ config, tokenManager, routeTable, logger });
 
 server.listen(config.listenPort, config.listenHost, () => {
   logger.info(
@@ -30,6 +33,8 @@ server.listen(config.listenPort, config.listenHost, () => {
       listenHost: config.listenHost,
       listenPort: config.listenPort,
       upstreamBaseUrl: config.upstreamBaseUrl,
+      modelRoutesFile: config.modelRoutesFile,
+      modelRoutes: Object.fromEntries(routeTable.current()),
       scope: config.scope,
       upstreamHeadersTimeoutMs: config.upstreamHeadersTimeoutMs,
       upstreamBodyTimeoutMs: config.upstreamBodyTimeoutMs

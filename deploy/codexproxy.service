@@ -15,6 +15,7 @@ Environment=NODE_BIN=/root/.nvm/versions/node/v22.22.0/bin/node
 Environment=LISTEN_HOST=127.0.0.1
 Environment=LISTEN_PORT=17777
 Environment=UPSTREAM_AOAI_BASE_URL=https://pmagent2.openai.azure.com/openai/v1
+Environment=MODEL_ROUTES_FILE=/etc/codexproxy/model-routes.json
 Environment=AZURE_OPENAI_SCOPE=https://cognitiveservices.azure.com/.default
 Environment=TOKEN_REFRESH_BUFFER_MS=300000
 Environment=UPSTREAM_HEADERS_TIMEOUT_MS=600000

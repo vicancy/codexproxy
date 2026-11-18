@@ -1,7 +1,10 @@
 import http from "node:http";
+import zlib from "node:zlib";
 import { URL } from "node:url";
 import { request as undiciRequest } from "undici";
 import { CredentialUnavailableError } from "./auth.js";
+
+const API_PREFIX = "/openai/v1";
 
 function normalizeUpstreamHeaders(incomingHeaders, token) {
   const headers = { ...incomingHeaders };
@@ -10,6 +13,48 @@ function normalizeUpstreamHeaders(incomingHeaders, token) {
   delete headers["api-key"];
   headers.authorization = `Bearer ${token}`;
   return headers;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function decodeForInspection(body, contentEncoding) {
+  const encoding = String(contentEncoding ?? "").trim().toLowerCase();
+  switch (encoding) {
+    case "":
+    case "identity":
+      return body;
+    case "gzip":
+    case "x-gzip":
+      return zlib.gunzipSync(body);
+    case "deflate":
+      return zlib.inflateSync(body);
+    case "br":
+      return zlib.brotliDecompressSync(body);
+    case "zstd":
+      return typeof zlib.zstdDecompressSync === "function" ? zlib.zstdDecompressSync(body) : null;
+    default:
+      return null;
+  }
+}
+
+// Best effort: returns null when the body is not inspectable JSON, so the request uses the default upstream.
+export function extractModel(body, contentEncoding) {
+  try {
+    const decoded = decodeForInspection(body, contentEncoding);
+    if (!decoded) {
+      return null;
+    }
+    const parsed = JSON.parse(decoded.toString("utf8"));
+    return typeof parsed?.model === "string" ? parsed.model : null;
+  } catch {
+    return null;
+  }
 }
 
 function writeJson(res, statusCode, body) {
@@ -22,7 +67,7 @@ function writeJson(res, statusCode, body) {
   res.end(JSON.stringify(body));
 }
 
-export function createProxyServer({ config, tokenManager, logger = console, requestImpl = undiciRequest }) {
+export function createProxyServer({ config, tokenManager, routeTable, logger = console, requestImpl = undiciRequest }) {
   return http.createServer(async (req, res) => {
     try {
       if (!req.url) {
@@ -41,19 +86,34 @@ export function createProxyServer({ config, tokenManager, logger = console, requ
         return;
       }
 
-      if (!req.url.startsWith("/openai/v1/")) {
+      if (!req.url.startsWith(`${API_PREFIX}/`)) {
         writeJson(res, 404, { error: "not_found", message: "Route not found" });
         return;
       }
 
       const token = await tokenManager.getAccessToken();
-      const upstreamUrl = new URL(req.url, `${config.upstreamBaseUrl}/`);
-
+      const headers = normalizeUpstreamHeaders(req.headers, token);
       const hasBody = req.method !== "GET" && req.method !== "HEAD";
+      let body = hasBody ? req : undefined;
+      let model = null;
+      let baseUrl = config.upstreamBaseUrl;
+
+      const isJson = /json/i.test(req.headers["content-type"] ?? "");
+      const modelRoutes = routeTable?.current() ?? new Map();
+      if (hasBody && isJson && modelRoutes.size > 0) {
+        body = await readBody(req);
+        model = extractModel(body, req.headers["content-encoding"]);
+        baseUrl = (model && modelRoutes.get(model.toLowerCase())) ?? config.upstreamBaseUrl;
+        delete headers["transfer-encoding"];
+        headers["content-length"] = String(body.length);
+      }
+
+      const upstreamUrl = new URL(`${baseUrl}${req.url.slice(API_PREFIX.length)}`);
+
       const upstream = await requestImpl(upstreamUrl, {
         method: req.method,
-        headers: normalizeUpstreamHeaders(req.headers, token),
-        body: hasBody ? req : undefined,
+        headers,
+        body,
         headersTimeout: config.upstreamHeadersTimeoutMs,
         bodyTimeout: config.upstreamBodyTimeoutMs
       });
@@ -72,7 +132,16 @@ export function createProxyServer({ config, tokenManager, logger = console, requ
       }
       res.end();
 
-      logger.info?.({ method: req.method, path: req.url, statusCode: upstream.statusCode }, "Upstream request completed");
+      logger.info?.(
+        {
+          method: req.method,
+          path: req.url,
+          model,
+          upstream: upstreamUrl.host,
+          statusCode: upstream.statusCode
+        },
+        "Upstream request completed"
+      );
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
 

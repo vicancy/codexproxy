@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createProxyServer } from "../src/proxy.js";
+import zlib from "node:zlib";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createProxyServer, extractModel } from "../src/proxy.js";
+import { ModelRouteTable } from "../src/routes.js";
 import { CredentialUnavailableError } from "../src/auth.js";
 
 function listen(server, host = "127.0.0.1") {
@@ -369,3 +374,93 @@ for (const eventType of ["response.completed", "response.failed"]) {
     assert.equal(await response.text(), body);
   });
 }
+
+test("model routes send matching models to their upstream and everything else to the default", async (t) => {
+  const hits = [];
+  function recordingUpstream(name) {
+    return http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) {
+        chunks.push(chunk);
+      }
+      hits.push({
+        name,
+        url: req.url,
+        method: req.method,
+        contentLength: req.headers["content-length"],
+        body: Buffer.concat(chunks)
+      });
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ upstream: name }));
+    });
+  }
+
+  const defaultUpstream = recordingUpstream("default");
+  const routedUpstream = recordingUpstream("routed");
+  t.after(() => close(defaultUpstream));
+  t.after(() => close(routedUpstream));
+  const defaultAddr = await listen(defaultUpstream);
+  const routedAddr = await listen(routedUpstream);
+
+  const routesDir = fs.mkdtempSync(path.join(os.tmpdir(), "codexproxy-proxy-routes-"));
+  t.after(() => fs.rmSync(routesDir, { recursive: true, force: true }));
+  const routesFile = path.join(routesDir, "model-routes.json");
+  fs.writeFileSync(
+    routesFile,
+    JSON.stringify({
+      routes: [{ models: ["gpt-6.2-sol", "gpt-6.2-astra"], baseUrl: `http://127.0.0.1:${routedAddr.port}` }]
+    })
+  );
+  const routeTable = new ModelRouteTable({ filePath: routesFile, logger: { info() {}, error() {} } }).init();
+
+  const proxy = createTestProxy({
+    config: {
+      upstreamBaseUrl: `http://127.0.0.1:${defaultAddr.port}/openai/v1`
+    },
+    routeTable
+  });
+  t.after(() => close(proxy));
+  const proxyAddr = await listen(proxy);
+  const base = `http://127.0.0.1:${proxyAddr.port}/openai/v1`;
+
+  async function post(body, headers = {}) {
+    const response = await fetch(`${base}/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body
+    });
+    return (await response.json()).upstream;
+  }
+
+  const solBody = JSON.stringify({ model: "gpt-6.2-sol", input: "ping" });
+  assert.equal(await post(solBody), "routed");
+  assert.equal(await post(JSON.stringify({ model: "GPT-6.2-Astra", input: "ping" })), "routed");
+  assert.equal(await post(JSON.stringify({ model: "gpt-6-astra", input: "ping" })), "default");
+  assert.equal(await post("not json"), "default");
+
+  const gzipped = zlib.gzipSync(Buffer.from(solBody));
+  assert.equal(await post(gzipped, { "content-encoding": "gzip" }), "routed");
+
+  const models = await fetch(`${base}/models`);
+  assert.equal((await models.json()).upstream, "default");
+
+  assert.equal(hits[0].url, "/openai/v1/responses");
+  assert.equal(hits[0].body.toString("utf8"), solBody);
+  assert.equal(hits[0].contentLength, String(Buffer.byteLength(solBody)));
+  assert.deepEqual(hits[4].body, gzipped);
+  assert.equal(hits[5].method, "GET");
+  assert.equal(hits[5].url, "/openai/v1/models");
+
+  const tmp = `${routesFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ routes: [] }));
+  fs.renameSync(tmp, routesFile);
+  assert.equal(await post(solBody), "default", "routes file edits apply without restarting the proxy");
+});
+
+test("extractModel tolerates non-JSON and unsupported encodings", () => {
+  assert.equal(extractModel(Buffer.from('{"model":"m"}')), "m");
+  assert.equal(extractModel(Buffer.from('{"model":1}')), null);
+  assert.equal(extractModel(Buffer.from("garbage")), null);
+  assert.equal(extractModel(Buffer.from('{"model":"m"}'), "unknown-encoding"), null);
+  assert.equal(extractModel(Buffer.from("not gzip"), "gzip"), null);
+});
