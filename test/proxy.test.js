@@ -464,3 +464,114 @@ test("extractModel tolerates non-JSON and unsupported encodings", () => {
   assert.equal(extractModel(Buffer.from('{"model":"m"}'), "unknown-encoding"), null);
   assert.equal(extractModel(Buffer.from("not gzip"), "gzip"), null);
 });
+
+const bodyEncoders = {
+  identity: (body) => body,
+  gzip: zlib.gzipSync,
+  deflate: zlib.deflateSync,
+  br: zlib.brotliCompressSync,
+  ...(zlib.zstdCompressSync ? { zstd: zlib.zstdCompressSync } : {})
+};
+
+// Use real HTTP on both sides so stale compression or content-length fails the test.
+for (const route of ["/responses", "/responses/compact?api-version=test"]) {
+  for (const [encoding, encode] of Object.entries(bodyEncoders)) {
+    test(`image cap forwards valid ${encoding} ${route} requests without model routing`, { timeout: 10_000 }, async (t) => {
+      const hits = [];
+      const logs = [];
+      const upstream = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        hits.push({ headers: req.headers, body: Buffer.concat(chunks), url: req.url });
+        res.setHeader("content-type", "text/event-stream");
+        res.end('data: {"type":"response.completed"}\n\n');
+      });
+      t.after(() => close(upstream));
+      const upstreamAddr = await listen(upstream);
+      const proxy = createTestProxy({
+        config: { upstreamBaseUrl: `http://127.0.0.1:${upstreamAddr.port}/openai/v1` },
+        logger: { info(meta, message) { logs.push({ meta, message }); }, error() {} }
+      });
+      t.after(() => close(proxy));
+      const addr = await listen(proxy);
+      const request = {
+        model: "gpt-6-astra", stream: true,
+        input: Array.from({ length: 51 }, (_, i) => ({
+          type: "custom_tool_call_output", call_id: `call-${i}`,
+          output: [{ type: "input_text", text: `screen-${i}` }, { type: "input_image", image_url: `image-${i}` }]
+        }))
+      };
+      const body = encode(Buffer.from(JSON.stringify(request)));
+      const response = await fetch(`http://127.0.0.1:${addr.port}/openai/v1${route}`, {
+        method: "POST", body,
+        headers: { "content-type": "application/json", "content-encoding": encoding, "content-md5": "stale", digest: "stale" }
+      });
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'data: {"type":"response.completed"}\n\n');
+      assert.equal(hits.length, 1, "no retries");
+      const hit = hits[0];
+      assert.equal(hit.url, `/openai/v1${route}`);
+      assert.equal(hit.headers["content-encoding"], undefined);
+      assert.equal(hit.headers["content-md5"], undefined);
+      assert.equal(hit.headers.digest, undefined);
+      assert.equal(Number(hit.headers["content-length"]), hit.body.length);
+      const sent = JSON.parse(hit.body);
+      const images = sent.input.flatMap(i => i.output).filter(p => p.type === "input_image");
+      assert.deepEqual(images.map(p => p.image_url), Array.from({ length: 40 }, (_, i) => `image-${i + 11}`));
+      assert.deepEqual(sent.input.map(i => i.call_id), request.input.map(i => i.call_id));
+      assert.deepEqual(sent.input.map(i => i.output[0]), request.input.map(i => i.output[0]));
+      const applied = logs.find(l => l.message === "Request image budget applied");
+      assert.equal(applied.meta.before, 51);
+      assert.equal(applied.meta.after, 40);
+      assert.equal(applied.meta.removed, 11);
+      assert.ok(!JSON.stringify(logs).includes("image-0"), "logs contain counts, never image data");
+    });
+  }
+}
+
+for (const [encoding, encode] of Object.entries(bodyEncoders)) {
+  test(`at-budget ${encoding} payload preserves exact bytes and encoding`, async (t) => {
+    let captured;
+    const proxy = createTestProxy({
+      async requestImpl(url, options) {
+        captured = options;
+        return { statusCode: 200, headers: {}, body: null };
+      }
+    });
+    t.after(() => close(proxy));
+    const addr = await listen(proxy);
+    const body = encode(Buffer.from(JSON.stringify({
+      model: "m", input: [{ role: "user", content: Array.from({ length: 40 }, (_, i) => ({ type: "input_image", image_url: `i${i}` })) }]
+    }, null, 2)));
+    const response = await fetch(`http://127.0.0.1:${addr.port}/openai/v1/responses/compact`, {
+      method: "POST", headers: { "content-type": "application/json", "content-encoding": encoding }, body
+    });
+    await response.text();
+    assert.equal(response.status, 200);
+    assert.deepEqual(captured.body, body);
+    assert.equal(captured.headers["content-encoding"], encoding);
+  });
+}
+
+test("disabled budget and other endpoints keep over-budget bodies unchanged", async (t) => {
+  for (const [maxRequestImages, route] of [[0, "/responses"], [0, "/responses/compact"], [40, "/other"]]) {
+    let captured;
+    const proxy = createTestProxy({
+      config: { maxRequestImages },
+      async requestImpl(url, options) {
+        const chunks = [];
+        for await (const chunk of options.body) chunks.push(chunk);
+        captured = Buffer.concat(chunks);
+        return { statusCode: 200, headers: {}, body: null };
+      }
+    });
+    t.after(() => close(proxy));
+    const addr = await listen(proxy);
+    const body = Buffer.from(JSON.stringify({ input: [{ content: Array.from({ length: 51 }, () => ({ type: "input_image", image_url: "i" })) }] }));
+    const response = await fetch(`http://127.0.0.1:${addr.port}/openai/v1${route}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body
+    });
+    await response.text();
+    assert.deepEqual(captured, body);
+  }
+});

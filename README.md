@@ -119,8 +119,8 @@ curl -sS -w '\nHTTP_STATUS=%{http_code}\n' http://127.0.0.1:17777/readyz
 - `baseUrl` 只写资源域名时自动补 `/openai/v1`；也可以写完整的 `.../openai/v1`
 - 所有 endpoint 共用同一个 `AZURE_OPENAI_SCOPE` 和 `DefaultAzureCredential` token，WSL 登录身份需要在每个目标资源上有 `Cognitive Services OpenAI User`（或更高）权限
 - 模型名必须与目标资源上的 deployment 名一致
-- 文件不存在或 `routes` 为空时，代理行为与之前完全相同（请求体流式透传，不做缓冲）
-- 配置了路由时，JSON 请求体会先完整读入内存以解析 `model`，再原样转发（压缩请求体只用于解析，转发的仍是原始字节）
+- 配置了路由或启用了下述图片上限时，相关 JSON 请求体会先完整读入内存。未触发图片裁剪时，仍原样转发原始字节（包括压缩数据）。
+- 路由为空且图片上限关闭时，请求体流式透传，不做缓冲。
 
 生效方式：
 - **修改文件后自动生效，无需重启服务**。代理在每个请求前检查文件是否变化，变化时重新加载并记录日志 `Model routes reloaded`
@@ -142,6 +142,18 @@ for m in gpt-6.2-sol gpt-6.2-astra; do
     -d "{\"model\":\"$m\",\"input\":\"ping\",\"max_output_tokens\":32}"
 done
 ```
+
+### Computer use 图片数量兜底
+
+`MAX_REQUEST_IMAGES=40` 为默认值；可在 `/etc/default/codexproxy` 中设置为 1–50，设为 `0` 关闭，修改后重启服务。
+
+- 对 JSON `POST /openai/v1/responses` 和 `/openai/v1/responses/compact` 同时生效，包括带查询参数的请求。
+- 按 `input` 顺序统计消息 `content[]` 和工具结果 `output[]` 中的 `input_image`，每次请求只保留最后 40 张。适用于当前 Codex computer-use/MCP 的截图格式。
+- 超额的较早图片原位替换成 `input_text` 占位；保留文字、工具调用及其结果、ID、加密内容。用户消息中的参考图片也参与同一预算，旧图细节会丢失于该次模型输入；本地聊天文件和原图不会被改写。
+- 这不是语义摘要，不会主动触发 Codex 压缩；作用是避免“压缩请求本身超过上游 50 张上限”。仍由 Codex 发起正常压缩。
+- 支持 identity、gzip/x-gzip、deflate、br、zstd（zstd 要求运行时支持，当前服务 Node 22.22.0 支持）。未超限请求保持原始字节；发生裁剪时发送未压缩 JSON，重新计算长度并移除旧压缩/摘要头。
+- 只记录 `before`、`removed`、`after` 数量，不记录图片、文字或凭据。检索日志：`journalctl -u codexproxy -o cat | grep 'Request image budget applied'`。
+- 无法解析的 JSON 或不支持的编码沿用原样转发并记录跳过日志；不会为此重试。服务端 `previous_response_id` 引用的隐藏历史、加密内容内的图片和其他图像结构不在可见图片预算内。因此这个限制适用于当前 Codex 随请求携带历史的格式，而不是所有 API 的通用图片总量保证。
 
 ## 5. 怎么看错误日志（重点）
 
