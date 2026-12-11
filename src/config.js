@@ -1,5 +1,3 @@
-import { DEFAULT_MAX_REQUEST_IMAGES } from "./image-budget.js";
-
 const DEFAULTS = {
   LISTEN_HOST: "127.0.0.1",
   LISTEN_PORT: "17777",
@@ -50,13 +48,7 @@ export function loadConfig(env = process.env) {
   const upstreamHeadersTimeoutMs = parsePositiveInt(env, "UPSTREAM_HEADERS_TIMEOUT_MS", DEFAULTS.UPSTREAM_HEADERS_TIMEOUT_MS);
   const upstreamBodyTimeoutMs = parsePositiveInt(env, "UPSTREAM_BODY_TIMEOUT_MS", DEFAULTS.UPSTREAM_BODY_TIMEOUT_MS);
 
-  const maxRequestImages = Number(env.MAX_REQUEST_IMAGES ?? DEFAULT_MAX_REQUEST_IMAGES);
-  if (!Number.isSafeInteger(maxRequestImages) || maxRequestImages < 0 || maxRequestImages > 50 || env.MAX_REQUEST_IMAGES?.trim() === "") {
-    throw new Error("MAX_REQUEST_IMAGES must be an integer from 0 to 50 (0 disables trimming)");
-  }
-
   return {
-    maxRequestImages,
     listenHost,
     listenPort,
     upstreamBaseUrl,

@@ -3,7 +3,6 @@ import zlib from "node:zlib";
 import { URL } from "node:url";
 import { request as undiciRequest } from "undici";
 import { CredentialUnavailableError } from "./auth.js";
-import { applyImageBudget, DEFAULT_MAX_REQUEST_IMAGES } from "./image-budget.js";
 
 const API_PREFIX = "/openai/v1";
 
@@ -44,22 +43,18 @@ function decodeForInspection(body, contentEncoding) {
   }
 }
 
-// Best effort: malformed/unsupported bodies retain the existing pass-through behavior.
-function inspectJson(body, contentEncoding) {
+// Best effort: returns null when the body is not inspectable JSON, so the request uses the default upstream.
+export function extractModel(body, contentEncoding) {
   try {
     const decoded = decodeForInspection(body, contentEncoding);
     if (!decoded) {
       return null;
     }
-    return JSON.parse(decoded.toString("utf8"));
+    const parsed = JSON.parse(decoded.toString("utf8"));
+    return typeof parsed?.model === "string" ? parsed.model : null;
   } catch {
     return null;
   }
-}
-
-export function extractModel(body, contentEncoding) {
-  const parsed = inspectJson(body, contentEncoding);
-  return typeof parsed?.model === "string" ? parsed.model : null;
 }
 
 function writeJson(res, statusCode, body) {
@@ -105,28 +100,10 @@ export function createProxyServer({ config, tokenManager, routeTable, logger = c
 
       const isJson = /json/i.test(req.headers["content-type"] ?? "");
       const modelRoutes = routeTable?.current() ?? new Map();
-      const pathname = req.url.split("?", 1)[0];
-      const maxImages = config.maxRequestImages ?? DEFAULT_MAX_REQUEST_IMAGES;
-      const enforceImageBudget = req.method === "POST" && maxImages > 0 &&
-        (pathname === `${API_PREFIX}/responses` || pathname === `${API_PREFIX}/responses/compact`);
-      if (hasBody && isJson && (modelRoutes.size > 0 || enforceImageBudget)) {
+      if (hasBody && isJson && modelRoutes.size > 0) {
         body = await readBody(req);
-        const parsed = inspectJson(body, req.headers["content-encoding"]);
-        model = typeof parsed?.model === "string" ? parsed.model : null;
+        model = extractModel(body, req.headers["content-encoding"]);
         baseUrl = (model && modelRoutes.get(model.toLowerCase())) ?? config.upstreamBaseUrl;
-        if (enforceImageBudget && parsed) {
-          const budget = applyImageBudget(parsed, maxImages);
-          if (budget.removed > 0) {
-            body = Buffer.from(JSON.stringify(parsed), "utf8");
-            // Rewritten bodies are sent as plain JSON; never retain stale compression/framing.
-            delete headers["content-encoding"];
-            delete headers["content-md5"];
-            delete headers["digest"];
-            logger.info?.({ method: req.method, path: req.url, model, maxImages, ...budget }, "Request image budget applied");
-          }
-        } else if (enforceImageBudget && parsed === null) {
-          logger.info?.({ method: req.method, path: req.url }, "Image budget skipped: request body is not inspectable JSON");
-        }
         delete headers["transfer-encoding"];
         headers["content-length"] = String(body.length);
       }

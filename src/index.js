@@ -33,7 +33,6 @@ server.listen(config.listenPort, config.listenHost, () => {
       listenHost: config.listenHost,
       listenPort: config.listenPort,
       upstreamBaseUrl: config.upstreamBaseUrl,
-      maxRequestImages: config.maxRequestImages,
       modelRoutesFile: config.modelRoutesFile,
       modelRoutes: Object.fromEntries(routeTable.current()),
       scope: config.scope,
