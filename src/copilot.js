@@ -2,6 +2,53 @@ import { randomUUID } from "node:crypto";
 import { request as undiciRequest } from "undici";
 import { copilotClientHeaders } from "./copilot-auth.js";
 import { isClaudeReasoning } from "./claude.js";
+import { isGeminiReasoning } from "./gemini.js";
+
+function isUserInput(item) {
+  if (!item || item.role !== "user" || item.type && item.type !== "message") return false;
+  const provenance = item.internal_chat_message_metadata_passthrough?.content_item_metadata;
+  if (Array.isArray(provenance) && provenance.length && !provenance.some(part => part?.provenance?.type === "user")) return false;
+  const parts = typeof item.content === "string" ? [{ text: item.content }] : item.content;
+  // Codex also uses user messages for injected instructions and ambient state.
+  return Array.isArray(parts) && parts.length > 0 && !parts.some(part => typeof part?.text === "string" &&
+    /^(?:# AGENTS\.md instructions\b|<user_instructions>|<environment_context>|<turn_aborted>|<external_browser_tabs>|<user_shell_command>|<skill(?:\s|>))/i.test(part.text.trimStart()));
+}
+
+export function omitPreviousTurnImages(payload) {
+  const input = payload.input;
+  if (!Array.isArray(input)) return { payload, changes: [] };
+  let start = input.findLastIndex(isUserInput);
+  if (start < 0) return { payload, changes: [] };
+  const turnId = input[start].internal_chat_message_metadata_passthrough?.turn_id;
+  if (typeof turnId === "string" && turnId) {
+    start = input.findIndex(item => item?.internal_chat_message_metadata_passthrough?.turn_id === turnId);
+  } else {
+    // Wire requests often omit turn IDs. Keep adjacent user inputs together:
+    // attachments and text can arrive as separate messages in the same turn.
+    for (let i = start - 1; i >= 0; i--) {
+      const item = input[i];
+      if (isUserInput(item)) start = i;
+      else if (item?.type !== "additional_tools" &&
+        !((!item?.type || item.type === "message") && ["user", "system", "developer"].includes(item?.role))) break;
+    }
+  }
+  let count = 0;
+  const rewritten = input.map((item, index) => {
+    if (index >= start || !item) return item;
+    const field = ["function_call_output", "custom_tool_call_output"].includes(item.type) ? "output"
+      : item.type === "message" || !item.type && item.role ? "content" : null;
+    if (!field || !Array.isArray(item[field]) || !item[field].some(part => part?.type === "input_image")) return item;
+    return { ...item, [field]: item[field].map(part => {
+      if (part?.type !== "input_image") return part;
+      count++;
+      // Keep message/tool-result structure and surrounding text intact, even
+      // for image-only results. Never edit the client's persisted transcript.
+      return { type: "input_text", text: "[Image from an earlier user turn omitted by proxy.]" };
+    }) };
+  });
+  return count ? { payload: { ...payload, input: rewritten },
+    changes: [{ action: "omit_previous_turn_images", path: "input", count }] } : { payload, changes: [] };
+}
 
 export function adaptCopilotResponses(payload) {
   const changes = [];
@@ -22,9 +69,9 @@ export function adaptCopilotResponses(payload) {
   }
   if (Array.isArray(result.input)) {
     result.input = result.input.flatMap((item, index) => {
-      // Our Claude envelope is not OpenAI encrypted reasoning. Keep all other
+      // Adapter envelopes are not OpenAI encrypted reasoning. Keep all other
       // reasoning and visible history unchanged when switching back to GPT.
-      if (isClaudeReasoning(item)) {
+      if (isClaudeReasoning(item) || isGeminiReasoning(item)) {
         changes.push({ action: "omit_incompatible_reasoning", path: `input.${index}` });
         return [];
       }

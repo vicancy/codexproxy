@@ -4,16 +4,19 @@ The native Copilot route accepts Codex Responses requests for Claude model IDs a
 
 ## Select Opus in Codex
 
-Export the current desktop client's catalog using its bundled Codex executable (an older separately installed CLI may not support `debug models`):
+Export the current desktop client's catalog as a schema and instruction template using its bundled Codex executable (an older separately installed CLI may not support `debug models`):
 
 ```sh
 codex debug models > current-models.json
-node scripts/create-claude-catalog.mjs current-models.json codexproxy-models.json
 ```
 
-Set the global `model_catalog_json` in `~/.codex/config.toml` to the absolute path of `codexproxy-models.json`, before any TOML table headers. Keep the provider pointing to `http://127.0.0.1:17777/openai/v1` with `wire_api = "responses"`. Reload the client and select **Claude Opus 5.5**. The catalog preserves existing models and adds Opus with `low`, `medium`, `high`, `xhigh` and `max`; regenerate it from a fresh export after updating Codex. For CLI use, choose `-m claude-opus-5.5`.
+Place `current-models.json` on the proxy host, set `CODEX_MODEL_CATALOG_FILE` to its absolute path in the proxy environment, and restart the proxy. Each request to `http://127.0.0.1:17777/codex/models` fetches the account's live Copilot model list and converts it to the Codex format. The file supplies client metadata and instructions, not a fixed model list. Copilot policy, picker visibility, protocol support, reasoning levels and context limits determine the resulting catalog.
 
-Opus advertises a 1,000,000-token context window; this catalog sets auto-compaction at 850,000 tokens. The adapter defaults to 16,000 maximum output tokens unless `max_output_tokens` is supplied. Client history/compaction behavior still determines the usable context. The proxy requires full input history and does not implement `previous_response_id` storage or the Responses `/compact` endpoint.
+In `~/.codex/config.toml`, remove any global `model_catalog_json` setting and add `model_catalog_url = "http://127.0.0.1:17777/codex/models"` inside the selected `[model_providers.<name>]` table. Keep the provider's `base_url` pointing to `http://127.0.0.1:17777/openai/v1` with `wire_api = "responses"`. A local `model_catalog_json` takes precedence and prevents fetching the remote catalog. This requires a Codex version supporting `model_catalog_url`.
+
+Fully quit and reopen the desktop app, then select an available Claude model. The adapter supports Claude models advertising `/v1/messages`, adaptive thinking, streaming and tool calls; reasoning levels come from Copilot. Models added or removed upstream are reflected on the next catalog fetch. Refresh the schema template after updating Codex. For CLI use, for example, choose `-m claude-opus-5.5`.
+
+Context limits come from Copilot; auto-compaction is set to 85% of the smaller of the context and prompt limits. The adapter defaults to 16,000 maximum output tokens unless `max_output_tokens` is supplied. Client history/compaction behavior still determines the usable context. The proxy requires full input history and does not implement `previous_response_id` storage or the Responses `/compact` endpoint.
 
 ## Supported behavior and limits
 

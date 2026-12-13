@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { responseTools } from "./response-tools.js";
 
 const opaquePrefix = "codexproxy.claude.v1.";
 export const isClaudeReasoning = item => item?.type === "reasoning" && typeof item.encrypted_content === "string" && item.encrypted_content.startsWith(opaquePrefix);
@@ -7,7 +8,6 @@ const levels = ["low", "medium", "high", "xhigh", "max"];
 export const isClaudeModel = model => typeof model === "string" && model.startsWith("claude-");
 export class ClaudeRequestError extends Error { statusCode = 400; }
 const reject = message => { throw new ClaudeRequestError(message); };
-const toolName = (name, namespace) => `tool_${createHash("sha256").update(JSON.stringify([namespace ?? null, name])).digest("hex").slice(0, 32)}`;
 const packet = (model, block) => opaquePrefix + Buffer.from(JSON.stringify({ model, block })).toString("base64");
 
 function content(parts) {
@@ -33,60 +33,12 @@ function content(parts) {
 
 export function adaptClaudeRequest(payload) {
   if (payload.previous_response_id) reject("Claude requires full input history; previous_response_id is unsupported");
-  const tools = [], toolMap = new Map(), changes = [{ action: "translate_protocol", path: "responses_to_messages" }];
-  const visitTool = (tool, namespace, source = "tools") => {
-    if (!tool || typeof tool !== "object" || Array.isArray(tool)) reject("Invalid Claude tool definition");
-    // Codex may advertise its OpenAI-hosted search even for a custom catalog.
-    // External search/MCP functions remain available; this hosted tool cannot run on Copilot.
-    if (["web_search", "web_search_preview"].includes(tool.type)) {
-      changes.push({ action: "omit_unsupported_tool", path: tool.type }); return;
-    }
-    if (tool.type === "namespace") {
-      if (!Array.isArray(tool.tools) || typeof tool.name !== "string") reject("Invalid tool namespace");
-      return tool.tools.forEach(t => visitTool(t, tool.name, source));
-    }
-    if (!["function", "custom"].includes(tool.type) || typeof tool.name !== "string") reject(`Unsupported Claude tool type: ${tool.type}`);
-    // "functions" is the Responses default namespace: OpenAI returns its calls
-    // without a namespace, and Claude-native Codex requests define them flat.
-    const ns = namespace === "functions" ? undefined : namespace;
-    const name = toolName(tool.name, ns), existing = toolMap.get(name);
-    const schema = tool.type === "custom" ? { type: "object", properties: { input: { type: "string", description: "The complete raw tool input." } }, required: ["input"], additionalProperties: false }
-      : tool.parameters ?? { type: "object", properties: {} };
-    const definition = { name, description: tool.description ?? "", input_schema: schema };
-    if (existing) {
-      if (existing.source === "tools") {
-        if (source === "tools") reject("Duplicate tool name");
-        // The current top-level catalog is authoritative over tools carried in history.
-        if (!changes.some(c => c.action === "omit_duplicate_tool")) changes.push({ action: "omit_duplicate_tool", path: "input.additional_tools" });
-        return;
-      }
-      // A later additional_tools item supersedes an earlier definition.
-      tools[existing.index] = definition;
-      toolMap.set(name, { ...existing, name: tool.name, namespace: ns, type: tool.type });
-      return;
-    }
-    toolMap.set(name, { name: tool.name, namespace: ns, type: tool.type, source, index: tools.length });
-    tools.push(definition);
-  };
-  (payload.tools ?? []).forEach(t => visitTool(t));
+  const changes = [{ action: "translate_protocol", path: "responses_to_messages" }];
   const input = typeof payload.input === "string" ? [{ role: "user", content: payload.input }] : payload.input;
   if (!Array.isArray(input)) reject("Claude requires input messages");
-  // Codex can deliver tool definitions as history items instead of top-level
-  // tools. Claude only accepts top-level tools, so register them before
-  // resolving any historical tool calls.
-  const additional = input.filter(item => item?.type === "additional_tools");
-  for (const item of additional) {
-    if (!Array.isArray(item.tools)) reject("Invalid additional_tools input item");
-    item.tools.forEach(t => visitTool(t, undefined, "additional_tools"));
-  }
-  if (additional.length) changes.push({ action: "translate_additional_tools", path: "input.additional_tools" });
-  const resolveTool = item => {
-    const direct = toolName(item.name, item.namespace === "functions" ? undefined : item.namespace);
-    if (toolMap.has(direct)) return direct;
-    const matched = [...toolMap].filter(([, t]) => t.name === item.name || `${t.namespace}.${t.name}` === item.name);
-    // Old tool definitions can disappear from later turns; retain historical calls.
-    return matched.length === 1 ? matched[0][0] : direct;
-  };
+  const catalog = responseTools(payload, input, changes, reject);
+  const { toolMap, resolveTool } = catalog;
+  const tools = catalog.tools.map(({ parameters, ...tool }) => ({ ...tool, input_schema: parameters }));
   const messages = [], system = [];
   const finishAssistant = () => {
     const last = messages.at(-1);

@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
+import { gzipSync } from "node:zlib";
 import { mkdtemp, readFile, rm, stat, chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { request } from "undici";
 import { CopilotTokenManager, loginCopilot, saveCopilotCredential, readCopilotCredential } from "../src/copilot-auth.js";
-import { adaptCopilotResponses, createCopilotClient } from "../src/copilot.js";
+import { adaptCopilotResponses, createCopilotClient, omitPreviousTurnImages } from "../src/copilot.js";
 import { loadConfig } from "../src/config.js";
 import { createProxyServer } from "../src/proxy.js";
 import { inspectRequest } from "../src/request-diagnostics.js";
@@ -295,11 +296,209 @@ test("native payload bounds apply to exact UTF-8 bytes before and after adaptati
     const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1/responses`, {
       method: "POST", headers: { "content-type": "application/json" }, body
     });
-    await response.text();
-    assert.equal(response.status, sticky ? 413 : 200);
+    const result = await response.json();
+    assert.equal(response.status, sticky ? 400 : 200);
+    if (sticky) assert.equal(result.error.code, "context_length_exceeded");
     assert.equal(requests, sticky ? 0 : 1);
     const completed = records.findLast(record => record.event === "request.completed");
     assert.equal(completed.client_status_code, response.status);
     if (sticky) assert.equal(completed.error_origin, "local_validation");
+  }
+});
+
+test("old turn images are replaced while current inputs, tool images and non-image history stay intact", () => {
+  const image = { type: "input_image", image_url: "data:image/png;base64,PRIVATE_IMAGE", detail: "original" };
+  const text = value => ({ type: "input_text", text: value });
+  const payload = { input: [
+    { role: "user", content: [text("Old question"), image] },
+    { type: "function_call", call_id: "old", name: "screenshot", arguments: "{}" },
+    { type: "function_call_output", call_id: "old", output: [image, text("Old observation")] },
+    { type: "custom_tool_call", call_id: "old-custom", name: "exec", input: "screenshot" },
+    { type: "custom_tool_call_output", call_id: "old-custom", output: [image] },
+    { role: "assistant", content: "Done" },
+    { role: "user", content: [image] },
+    { role: "developer", content: "Current instructions" },
+    { role: "user", content: "Compare these" },
+    { type: "function_call", call_id: "new", name: "screenshot", arguments: "{}" },
+    { type: "function_call_output", call_id: "new", output: [image] },
+    { role: "user", content: "<external_browser_tabs>state</external_browser_tabs>" },
+    { role: "user", content: [text("# AGENTS.md instructions for /repo"), text("<environment_context>state</environment_context>")] }
+  ] };
+  const copy = structuredClone(payload);
+  const { payload: result, changes } = omitPreviousTurnImages(payload);
+  assert.deepEqual(payload, copy);
+  assert.equal(result.input.length, payload.input.length);
+  assert.equal(result.input[0].content[1].type, "input_text");
+  assert.equal(result.input[2].output[0].type, "input_text");
+  assert.equal(result.input[4].output[0].type, "input_text");
+  assert.deepEqual(result.input[0].content[0], text("Old question"));
+  assert.deepEqual(result.input[2].output[1], text("Old observation"));
+  for (const index of [1, 3, 5, 6, 7, 8, 9, 10, 11, 12]) assert.deepEqual(result.input[index], payload.input[index]);
+  assert.equal(changes[0].count, 3);
+  assert.doesNotMatch(JSON.stringify(changes), /PRIVATE/);
+  assert.deepEqual(omitPreviousTurnImages(result), { payload: result, changes: [] });
+});
+
+test("explicit turn IDs preserve images across steering messages in the same turn", () => {
+  const image = { type: "input_image", image_url: "data:image/png;base64,YQ==" };
+  const user = turn => ({ role: "user", content: [image], internal_chat_message_metadata_passthrough: { turn_id: turn } });
+  const payload = { input: [user("old"), { role: "assistant", content: "Done" }, user("current"),
+    { type: "custom_tool_call_output", call_id: "current", output: [image] },
+    user("current"), { role: "user", content: "Injected status", internal_chat_message_metadata_passthrough: {
+      content_item_metadata: [{ provenance: { type: "harness" } }] } }] };
+  const result = omitPreviousTurnImages(payload);
+  assert.equal(result.payload.input[0].content[0].type, "input_text");
+  assert.deepEqual(result.payload.input.slice(1), payload.input.slice(1));
+  assert.equal(result.changes[0].count, 1);
+});
+
+test("images are retained when there is no user boundary or only one user turn", () => {
+  const output = { type: "custom_tool_call_output", call_id: "current", output: [
+    { type: "input_image", image_url: "data:image/png;base64,YQ==" }] };
+  for (const input of [[output], [{ role: "user", content: "Inspect" }, output],
+    [output, { role: "user", content: "<environment_context>state</environment_context>" }], "Hello"]) {
+    const payload = { input };
+    assert.deepEqual(omitPreviousTurnImages(payload), { payload, changes: [] });
+  }
+});
+
+for (const [model, chunked] of [["gpt-6-astra", false], ["claude-opus-5.5", true]]) {
+  test(`native ${model} prunes old images and forwards current inputs larger than 5 MB`, async t => {
+    const captured = [], records = [];
+    const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
+      logger: { info: r => records.push(r), error: r => records.push(r) },
+      copilotClient: { async request(path, options) {
+        captured.push({ path, payload: JSON.parse(options.body), bytes: options.body.length });
+        assert.equal(Number(options.headers["content-length"]), options.body.length);
+        const response = model.startsWith("claude-") ? { id: "msg_test", type: "message", role: "assistant", model,
+          content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 1 } } : {};
+        return { statusCode: 200, headers: { "content-type": "application/json" },
+          body: (async function* () { yield JSON.stringify(response); })() };
+      } } });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => proxy.close(resolve)));
+    const url = `http://127.0.0.1:${proxy.address().port}/openai/v1/responses`;
+    const largeImage = { type: "input_image", image_url: `data:image/png;base64,${"A".repeat(5_100_000)}` };
+    const currentImage = { type: "input_image", image_url: "data:image/png;base64,YQ==" };
+    const payload = { model, tools: [{ type: "function", name: "screenshot", parameters: { type: "object", properties: {} } }],
+      input: [{ role: "user", content: [largeImage] }, { role: "assistant", content: "Old image inspected" },
+        { role: "user", content: [currentImage] },
+        { type: "function_call", call_id: "current-call", name: "screenshot", arguments: "{}" },
+        { type: "function_call_output", call_id: "current-call", output: [currentImage] }] };
+    const body = JSON.stringify(payload);
+    let status;
+    if (chunked) {
+      status = await new Promise((resolve, reject) => {
+        const req = http.request(url, { method: "POST", headers: { "content-type": "application/json" } }, res => {
+          res.resume(); res.on("error", reject); res.on("end", () => resolve(res.statusCode));
+        });
+        req.on("error", reject); req.write(body.slice(0, 1000)); req.end(body.slice(1000));
+      });
+    } else {
+      const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
+      status = response.status; await response.text();
+    }
+    assert.equal(status, 200);
+    assert.equal(captured.length, 1);
+    assert.ok(captured[0].bytes < 5_000_000);
+    const forwarded = captured[0].payload;
+    if (model.startsWith("claude-")) {
+      assert.equal(captured[0].path, "/v1/messages");
+      assert.equal(forwarded.messages[0].content[0].type, "text");
+      assert.equal(forwarded.messages[2].content[0].source.data, "YQ==");
+      assert.equal(forwarded.messages.at(-1).content[0].content[0].source.data, "YQ==");
+    } else {
+      assert.equal(forwarded.input[0].content[0].type, "input_text");
+      assert.deepEqual(forwarded.input.slice(1), payload.input.slice(1));
+    }
+    const prepared = records.find(r => r.event === "request.prepared");
+    assert.ok(prepared.request.body_bytes > 5_000_000);
+    assert.equal(prepared.request.forwarded_body_bytes, captured[0].bytes);
+    assert.ok(prepared.changes.some(c => c.action === "omit_previous_turn_images" && c.count === 1));
+    // The upstream decides its own payload limit; current images are not removed.
+    payload.input[2].content = [largeImage];
+    const oversized = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+    assert.equal(oversized.status, 200);
+    await oversized.text();
+    assert.equal(captured.length, 2);
+    assert.ok(captured[1].bytes > 5_000_000);
+    if (model.startsWith("claude-")) assert.equal(captured[1].payload.messages[2].content[0].source.data, "A".repeat(5_100_000));
+    else assert.deepEqual(captured[1].payload.input[2].content, [largeImage]);
+  });
+}
+
+for (const model of ["gpt-6-astra", "claude-opus-5.5", "gemini-3.1-pro"]) {
+  test(`upstream 413 for ${model} becomes a Codex context error without replaying the request`, async t => {
+    const records = [];
+    let attempts = 0;
+    const compressed = model === "gpt-6-astra";
+    const original = compressed ? gzipSync("<html>Payload Too Large</html>") : Buffer.from('{"error":{"code":"request_too_large"}}');
+    const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
+      logger: { info: r => records.push(r), error: r => records.push(r) },
+      copilotClient: { async request() {
+        attempts++;
+        return { statusCode: 413, headers: { "content-type": compressed ? "text/html" : "application/json",
+          "content-length": String(original.length), ...(compressed ? { "content-encoding": "gzip" } : {}), "x-request-id": "upstream-size-error" },
+          body: (async function* () { yield original; })() };
+      } } });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => proxy.close(resolve)));
+    const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1/responses`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, input: "Continue", stream: true })
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("content-encoding"), null);
+    assert.match(response.headers.get("content-type"), /application\/json/);
+    assert.equal(response.headers.get("x-request-id"), "upstream-size-error");
+    const result = await response.json();
+    assert.equal(result.error.type, "invalid_request_error");
+    assert.equal(result.error.code, "context_length_exceeded");
+    assert.equal(attempts, 1);
+    const completed = records.findLast(r => r.event === "request.completed");
+    assert.equal(completed.response.status_code, 413);
+    assert.equal(completed.response.bytes, original.length);
+    assert.equal(completed.client_status_code, 400);
+    assert.equal(completed.error_origin, "upstream");
+  });
+}
+
+test("the configurable local safety limit also returns a recoverable context error", async t => {
+  let attempts = 0;
+  const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct",
+    STICKY_HIGH_MAX_BODY_BYTES: "128" }), logger: quiet,
+    copilotClient: { async request() { attempts++; throw new Error("Request must be rejected before reaching the upstream"); } } });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  const url = `http://127.0.0.1:${proxy.address().port}/openai/v1/responses`;
+  const body = JSON.stringify({ model: "gpt-6-astra", input: "x".repeat(256) });
+  const fixed = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
+  assert.equal(fixed.status, 400);
+  assert.equal((await fixed.json()).error.code, "context_length_exceeded");
+  const chunked = await new Promise((resolve, reject) => {
+    const req = http.request(url, { method: "POST", headers: { "content-type": "application/json" } }, res => {
+      let text = ""; res.on("data", chunk => text += chunk); res.on("error", reject);
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+    });
+    req.on("error", reject); req.write(body.slice(0, 40)); req.end(body.slice(40));
+  });
+  assert.equal(chunked.status, 400);
+  assert.equal(chunked.body.error.code, "context_length_exceeded");
+  assert.match(chunked.body.error.message, /STICKY_HIGH_MAX_BODY_BYTES/);
+  assert.equal(attempts, 0);
+});
+
+test("unrelated errors and non-inference 413 responses retain their original status and body", async t => {
+  const original = '{"error":{"code":"unrelated_error","message":"Keep this response"}}';
+  for (const [statusCode, path] of [[400, "/responses"], [429, "/responses"], [413, "/files"]]) {
+    const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_PROXY_API_KEY: "test-key" }),
+      logger: quiet, requestImpl: async () => ({ statusCode, headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(original)) },
+        body: (async function* () { yield original; })() }) });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => proxy.close(resolve)));
+    const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}"
+    });
+    assert.equal(response.status, statusCode);
+    assert.equal(await response.text(), original);
   }
 });

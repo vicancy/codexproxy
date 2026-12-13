@@ -1,6 +1,6 @@
 # Codex WSL Proxy
 
-在 Windows 或 WSL 中运行本地代理，让 Codex 使用 Azure OpenAI 或 GitHub Copilot。Copilot 直连支持 GPT 和 Claude；WSL 部署还可通过 Usage Dashboard 查看用量。
+在 Windows 或 WSL 中运行本地代理，让 Codex 使用 Azure OpenAI 或 GitHub Copilot。Copilot 直连支持 GPT、Claude 和 Gemini；WSL 部署还可通过 Usage Dashboard 查看用量。
 
 | 用途 | 默认地址 |
 | --- | --- |
@@ -58,7 +58,7 @@ sudo install -m 600 deploy/codexproxy.env.example /etc/default/codexproxy
 
 选择下面一种上游，完成配置后再启动代理。
 
-### GitHub Copilot（GPT / Claude）
+### GitHub Copilot（GPT / Claude / Gemini）
 
 需要有对应模型权限的 Copilot 账户。执行并按提示登录：
 
@@ -76,6 +76,8 @@ COPILOT_ACCOUNT_TYPE=individual
 ```
 
 企业账户按实际类型将 `COPILOT_ACCOUNT_TYPE` 改为 `business` 或 `enterprise`。Copilot 接入使用非官方接口，模型权限和用量限制以账户为准。
+
+直连模式转发 GPT / Claude / Gemini 请求时，会把较早用户轮次的图片替换为文字占位，保留当前轮次的图片、历史文字和工具调用记录。没有轮次标识时，按最近一组连续用户输入划分，忽略 Codex 注入的环境、浏览器状态和指令消息；无法确定边界时保留图片。本地聊天记录不变，需要再次对照旧图时请重新附图或让工具重新读取。本地安全处理上限由 `STICKY_HIGH_MAX_BODY_BYTES` 控制（默认 32 MiB），不额外设置固定的 5 MB 上游阈值。Copilot 推理请求收到上游 413，或超过本地安全处理上限时，返回 HTTP 400 和 `error.code: context_length_exceeded`，让 Codex 在下一次继续时进入压缩恢复流程；当前输入本身过大时仍需缩小输入。
 
 ### Azure OpenAI
 
@@ -120,31 +122,39 @@ requires_openai_auth = false
 
 重新加载 Codex 并选择账户可用的模型。Azure 模式下，模型名使用对应的部署名称。切换 Azure / Copilot 后新建会话。
 
-## 使用 Claude
+## 从 Copilot 获取模型列表
 
-先完成上面的 **Copilot 直连**和 **连接 Codex**配置。Claude 使用同一个 API 地址，无需另起服务。
+先完成上面的 **Copilot 直连**和 **连接 Codex**配置。模型列表、名称、思考等级和上下文上限从当前 Copilot 账户动态获取；Claude 和 Gemini 使用同一个 API 地址，无需另起服务。
 
-1. 在项目目录中，使用当前 Codex 桌面客户端附带的 `codex` 可执行文件导出模型目录，再生成包含 Claude 的目录：
+1. 使用当前 Codex 桌面客户端附带的 `codex` 可执行文件导出目录，供 proxy 保留 Codex 所需的格式和模型指令：
 
    ```bash
    codex debug models > current-models.json
-   node scripts/create-claude-catalog.mjs current-models.json codexproxy-models.json
    ```
 
    如果提示不支持 `debug models`，请使用当前桌面客户端附带的可执行文件，而不是旧版独立 CLI。
 
-2. 在 Codex 的 `config.toml` 顶部、所有 `[表名]` 之前添加或修改以下配置。路径改为刚生成文件的绝对路径，并确保运行 Codex 的系统可以访问它：
+2. 将导出的目录放到运行 proxy 的系统上，设置环境变量 `CODEX_MODEL_CATALOG_FILE` 为文件的绝对路径，然后重启 proxy。WSL 服务在 `/etc/default/codexproxy` 中设置，例如：
 
-   ```toml
-   model_catalog_json = "C:/path/to/codexproxy-models.json"
-   model = "claude-opus-5.5"
+   ```ini
+   CODEX_MODEL_CATALOG_FILE=/home/your-user/.local/share/codexproxy/codex-models.json
    ```
 
-   Windows 客户端使用 Windows 路径；WSL CLI 使用 Linux 路径。保留前面的 `model_provider = "codexproxy"`。
+   每次请求 `http://127.0.0.1:17777/codex/models` 时，proxy 都会查询 Copilot `/models` 并转换为 Codex 目录。本地文件仅提供客户端格式和已有模型的指令，不决定模型名单。原有 `/openai/v1/models` 继续返回完整上游列表；上游查询失败会明确报错，不回退到静态名单。
 
-3. 重新加载 Codex，选择 **Claude Opus 5.5**。CLI 也可执行 `codex -m claude-opus-5.5`。
+3. 删除 Codex `config.toml` 顶部已有的 `model_catalog_json`，在当前 provider 配置表中添加：
 
-支持的思考等级为 `low`、`medium`、`high`、`xhigh`、`max`，默认 `high`；不要使用 `ultra`。更新 Codex 后，重新导出并生成模型目录。更多支持范围见 [Claude 使用说明](docs/claude.md)。
+   ```toml
+   [model_providers.codexproxy]
+   # 保留已有的 name、base_url、wire_api 等配置，不要重复创建同名表。
+   model_catalog_url = "http://127.0.0.1:17777/codex/models"
+   ```
+
+   如果 provider 使用其他名称，将配置加到对应表中。本地 `model_catalog_json` 会阻止远程目录加载，必须移除。使用支持 `model_catalog_url` 的 Codex 版本。
+
+4. 完全退出并重新打开 Codex，选择账户可用的模型。后续 Copilot 增删模型会在客户端下次获取目录时同步，无需修改代码或重启 proxy。
+
+目录只显示账户已启用、支持流式工具调用且代理能处理的模型：Responses 模型，以及直连模式下支持 adaptive thinking 的 Claude Messages 模型和支持 Chat Completions 的 Gemini 模型。仅支持 Interactions 的模型尚不显示。思考等级以 Copilot 返回值为准。更新 Codex 后可重新导出格式模板。支持范围见 [Claude 使用说明](docs/claude.md) 和 [Gemini 使用说明](docs/gemini.md)。
 
 ## Usage Dashboard
 

@@ -4,9 +4,12 @@ import { request as undiciRequest } from "undici";
 import { CredentialUnavailableError } from "./auth.js";
 import { normalizeResponseMessageIds } from "./response-stream.js";
 import { adaptClaudeRequest, adaptClaudeUpstream, ClaudeRequestError, isClaudeModel } from "./claude.js";
+import { adaptGeminiRequest, adaptGeminiUpstream, GeminiRequestError, isGeminiModel } from "./gemini.js";
 import { createTelemetry } from "./telemetry.js";
-import { adaptCopilotResponses } from "./copilot.js";
+import { adaptCopilotResponses, omitPreviousTurnImages } from "./copilot.js";
 import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { buildCopilotModelCatalog, validateCodexCatalog } from "./model-catalog.js";
 
 function normalizeUpstreamHeaders(incomingHeaders, token) {
   const headers = { ...incomingHeaders };
@@ -65,6 +68,10 @@ function writeJson(res, statusCode, body) {
   res.end(JSON.stringify(body));
 }
 
+function writeContextLengthError(res, message) {
+  writeJson(res, 400, { error: { type: "invalid_request_error", code: "context_length_exceeded", message } });
+}
+
 class RequestBodyError extends Error {
   constructor(statusCode, message) {
     super(message);
@@ -92,9 +99,10 @@ async function prepareRequestBody(req, config, telemetry) {
     throw new RequestBodyError(415, "Request adaptation does not support compressed inference requests");
   }
 
-  const limit = native ? Math.min(config.stickyHighMaxBodyBytes ?? 32 * 1024 * 1024, 5_000_000)
-    : config.stickyHighMaxBodyBytes;
-  const tooLarge = () => new RequestBodyError(413, `Inference request exceeds ${native ? "Copilot payload limit" : "STICKY_HIGH_MAX_BODY_BYTES"} (${limit})`);
+  // Bound buffering separately from the upstream payload: historical images
+  // can be removed only after the incoming JSON has been read and parsed.
+  const limit = config.stickyHighMaxBodyBytes ?? 32 * 1024 * 1024;
+  const tooLarge = () => new RequestBodyError(413, `Inference request exceeds STICKY_HIGH_MAX_BODY_BYTES (${limit})`);
   if (Number(req.headers["content-length"]) > limit) {
     throw tooLarge();
   }
@@ -133,18 +141,23 @@ async function prepareRequestBody(req, config, telemetry) {
     payload.reasoning_effort = "high";
     changes.push({ action: "sticky_high", path: "reasoning_effort" });
   }
-  let claude;
+  let claude, gemini;
   if (native && pathname === "/openai/v1/responses") {
-    const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload) : adaptCopilotResponses(payload);
+    const images = omitPreviousTurnImages(payload);
+    payload = images.payload;
+    changes.push(...images.changes);
+    const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload)
+      : isGeminiModel(payload.model) ? adaptGeminiRequest(payload) : adaptCopilotResponses(payload);
     if (isClaudeModel(payload.model)) claude = adapted;
+    if (isGeminiModel(payload.model)) gemini = adapted;
     payload = adapted.payload;
     changes.push(...adapted.changes);
   }
   const rewritten = sticky || changes.length ? Buffer.from(JSON.stringify(payload)) : body;
-  telemetry.forwardedPayload(payload, rewritten.length, rewritten, claude?.effort);
+  telemetry.forwardedPayload(payload, rewritten.length, rewritten, claude?.effort ?? gemini?.effort);
   if (native && rewritten.length > limit) throw tooLarge();
   telemetry.prepared(changes);
-  return { body: rewritten, claude };
+  return { body: rewritten, claude, gemini };
 }
 
 export function createProxyServer({ config, tokenManager, copilotClient, logger = console, requestImpl = undiciRequest }) {
@@ -153,6 +166,8 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
   }
   return http.createServer(async (req, res) => {
     let telemetry;
+    const copilotInference = config.upstreamProvider === "github-copilot" && req.method === "POST"
+      && req.url?.split("?")[0] === "/openai/v1/responses";
     const abort = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) { telemetry?.finish("client_disconnected"); abort.abort(); }
@@ -166,6 +181,42 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
 
       if (req.url === "/healthz") {
         writeJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.url.split("?")[0] === "/codex/models") {
+        res.setHeader("cache-control", "no-store");
+        if (req.method !== "GET") {
+          res.setHeader("allow", "GET");
+          writeJson(res, 405, { error: "method_not_allowed", message: "Use GET for the Codex model catalog" });
+          return;
+        }
+        if (!config.codexModelCatalogFile) {
+          writeJson(res, 503, { error: "catalog_not_configured", message: "Set CODEX_MODEL_CATALOG_FILE to a Codex model catalog" });
+          return;
+        }
+        try {
+          let catalog = JSON.parse(await readFile(config.codexModelCatalogFile, "utf8"));
+          validateCodexCatalog(catalog);
+          if (config.upstreamProvider === "github-copilot") {
+            const options = { method: "GET", signal: abort.signal,
+              headers: { authorization: `Bearer ${config.copilotProxyApiKey}` },
+              headersTimeout: config.upstreamHeadersTimeoutMs, bodyTimeout: config.upstreamBodyTimeoutMs };
+            const upstream = copilotClient ? await copilotClient.request("/openai/v1/models", options)
+              : await requestImpl(new URL("models", `${config.upstreamBaseUrl}/`), options);
+            const chunks = [];
+            for await (const chunk of upstream.body) chunks.push(Buffer.from(chunk));
+            if (upstream.statusCode !== 200) throw new Error("Copilot model discovery failed");
+            catalog = buildCopilotModelCatalog(catalog, JSON.parse(Buffer.concat(chunks).toString("utf8")),
+              { native: Boolean(copilotClient) });
+          }
+          logger.info?.({ event: "catalog.served", model_count: catalog.models.length,
+            client_version: new URL(req.url, "http://localhost").searchParams.get("client_version") }, "catalog.served");
+          writeJson(res, 200, catalog);
+        } catch (error) {
+          logger.error?.({ event: "catalog.failed", error: error.name }, "catalog.failed");
+          writeJson(res, 503, { error: "catalog_unavailable", message: "The Codex template or upstream model catalog cannot be loaded" });
+        }
         return;
       }
 
@@ -199,7 +250,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         throw new RequestBodyError(405, "Method not supported for this native Copilot endpoint");
       }
       const upstreamUrl = getUpstreamUrl(req.url, config);
-      const { body, claude } = await prepareRequestBody(req, config, telemetry);
+      const { body, claude, gemini } = await prepareRequestBody(req, config, telemetry);
       telemetry.stage("authentication");
       const token = tokenManager
         ? await tokenManager.getAccessToken()
@@ -219,13 +270,15 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
       let upstream;
       if (copilotClient) {
         const payload = Buffer.isBuffer(body) ? JSON.parse(body.toString("utf8")) : null;
-        upstream = await copilotClient.request(claude ? "/v1/messages" : req.url, { ...options,
+        upstream = await copilotClient.request(claude ? "/v1/messages" : gemini ? "/chat/completions" : req.url, { ...options,
           stream: payload?.stream === true,
           hasImages: claude ? payload.messages.some(item => item.content.some(part => part.type === "image" || part.type === "document" || part.type === "tool_result" && part.content.some(p => p.type === "image")))
+            : gemini ? payload.messages.some(item => Array.isArray(item.content) && item.content.some(part => part.type === "image_url"))
             : Array.isArray(payload?.input) && payload.input.some(item =>
               Array.isArray(item?.content) && item.content.some(part => part?.type === "input_image"))
         }, telemetry);
         if (claude) upstream = await adaptClaudeUpstream(upstream, claude);
+        if (gemini) upstream = await adaptGeminiUpstream(upstream, gemini);
       } else {
         telemetry.stage("upstream_headers");
         upstream = await requestImpl(upstreamUrl, options);
@@ -233,15 +286,29 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
 
       telemetry.stage("response_stream");
       telemetry.headers(upstream.statusCode, upstream.headers);
+      const contextLengthExceeded = copilotInference && upstream.statusCode === 413;
       const normalizeMessages = req.url.split("?")[0] === "/openai/v1/responses"
         && /^text\/event-stream\b/i.test(upstream.headers["content-type"] ?? "")
         && [undefined, "identity"].includes(upstream.headers["content-encoding"]);
       res.statusCode = upstream.statusCode;
       for (const [key, value] of Object.entries(upstream.headers)) {
         if (value !== undefined && key.toLowerCase() !== "x-codexproxy-request-id"
+            && !(contextLengthExceeded && ["content-length", "content-encoding", "transfer-encoding"].includes(key.toLowerCase()))
             && !(normalizeMessages && key.toLowerCase() === "content-length")) {
           res.setHeader(key, value);
         }
+      }
+
+      if (contextLengthExceeded) {
+        // Keep the upstream status/body in diagnostics, but give Codex the
+        // structured error it uses to compact history on the next continuation.
+        if (upstream.body) {
+          for await (const chunk of upstream.body) telemetry.chunk(chunk);
+        }
+        telemetry.localStatus(400);
+        writeContextLengthError(res, "Copilot rejected the inference request as too large. Compact the conversation or reduce the current input before retrying.");
+        telemetry.finish();
+        return;
       }
 
       if (upstream.body) {
@@ -266,11 +333,13 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         return;
       }
 
-      if (error instanceof RequestBodyError || error instanceof ClaudeRequestError) {
-        telemetry?.localStatus(error.statusCode);
+      if (error instanceof RequestBodyError || error instanceof ClaudeRequestError || error instanceof GeminiRequestError) {
+        const contextLengthExceeded = copilotInference && error instanceof RequestBodyError && error.statusCode === 413;
+        telemetry?.localStatus(contextLengthExceeded ? 400 : error.statusCode);
         telemetry?.finish("request_error", error);
         req.resume();
-        writeJson(res, error.statusCode, { error: "invalid_request", message: error.message });
+        if (contextLengthExceeded) writeContextLengthError(res, error.message);
+        else writeJson(res, error.statusCode, { error: "invalid_request", message: error.message });
         return;
       }
 
