@@ -59,7 +59,7 @@ function sendChunked(url, body) {
 
 test("Sticky High config is opt-in and normalizes exact deployment names", () => {
   assert.deepEqual(loadConfig({}).stickyHighModels, []);
-  assert.equal(loadConfig({}).stickyHighMaxBodyBytes, 32 * 1024 * 1024);
+  assert.equal(loadConfig({}).stickyHighMaxBodyBytes, undefined);
   assert.deepEqual(loadConfig({ STICKY_HIGH_MODELS: " gpt-6-astra, custom, gpt-6-astra, , " }).stickyHighModels,
     ["gpt-6-astra", "custom"]);
   assert.equal(loadConfig({ STICKY_HIGH_MAX_BODY_BYTES: "1024" }).stickyHighMaxBodyBytes, 1024);

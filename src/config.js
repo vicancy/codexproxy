@@ -8,8 +8,7 @@ const DEFAULTS = {
   TOKEN_REFRESH_BUFFER_MS: String(5 * 60 * 1000),
   UPSTREAM_HEADERS_TIMEOUT_MS: String(30 * 1000),
   UPSTREAM_BODY_TIMEOUT_MS: String(10 * 60 * 1000),
-  STICKY_HIGH_MODELS: "",
-  STICKY_HIGH_MAX_BODY_BYTES: String(32 * 1024 * 1024)
+  STICKY_HIGH_MODELS: ""
 };
 
 function parsePositiveInt(env, name, fallback) {
@@ -57,7 +56,8 @@ export function loadConfig(env = process.env) {
   const upstreamBodyTimeoutMs = parsePositiveInt(env, "UPSTREAM_BODY_TIMEOUT_MS", DEFAULTS.UPSTREAM_BODY_TIMEOUT_MS);
   const stickyHighModels = [...new Set((env.STICKY_HIGH_MODELS ?? DEFAULTS.STICKY_HIGH_MODELS)
     .split(",").map((model) => model.trim()).filter(Boolean))];
-  const stickyHighMaxBodyBytes = parsePositiveInt(env, "STICKY_HIGH_MAX_BODY_BYTES", DEFAULTS.STICKY_HIGH_MAX_BODY_BYTES);
+  const stickyHighMaxBodyBytes = env.STICKY_HIGH_MAX_BODY_BYTES === undefined
+    ? undefined : parsePositiveInt(env, "STICKY_HIGH_MAX_BODY_BYTES");
 
   return {
     upstreamProvider,

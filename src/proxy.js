@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { URL } from "node:url";
 import { request as undiciRequest } from "undici";
 import { CredentialUnavailableError } from "./auth.js";
@@ -6,7 +7,8 @@ import { normalizeResponseMessageIds } from "./response-stream.js";
 import { adaptClaudeRequest, adaptClaudeUpstream, ClaudeRequestError, isClaudeModel } from "./claude.js";
 import { adaptGeminiRequest, adaptGeminiUpstream, GeminiRequestError, isGeminiModel } from "./gemini.js";
 import { createTelemetry } from "./telemetry.js";
-import { adaptCopilotResponses, omitPreviousTurnImages } from "./copilot.js";
+import { adaptCopilotResponses, createResponsesParser, omitPreviousTurnImages } from "./copilot.js";
+import { createImageCompressor } from "./copilot-images.js";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { buildCopilotModelCatalog, validateCodexCatalog } from "./model-catalog.js";
@@ -79,7 +81,7 @@ class RequestBodyError extends Error {
   }
 }
 
-async function prepareRequestBody(req, config, telemetry) {
+async function prepareRequestBody(req, config, telemetry, compressImages) {
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
   const pathname = req.url.split("?")[0].replace(/\/$/, "");
   const native = config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct";
@@ -99,15 +101,15 @@ async function prepareRequestBody(req, config, telemetry) {
     throw new RequestBodyError(415, "Request adaptation does not support compressed inference requests");
   }
 
-  // Bound buffering separately from the upstream payload: historical images
-  // can be removed only after the incoming JSON has been read and parsed.
-  const limit = config.stickyHighMaxBodyBytes ?? 32 * 1024 * 1024;
+  const limit = config.stickyHighMaxBodyBytes ?? Infinity;
   const tooLarge = () => new RequestBodyError(413, `Inference request exceeds STICKY_HIGH_MAX_BODY_BYTES (${limit})`);
   if (Number(req.headers["content-length"]) > limit) {
     throw tooLarge();
   }
 
-  const chunks = [];
+  const parser = native && pathname === "/openai/v1/responses" ? createResponsesParser() : null;
+  const hash = createHash("sha256");
+  let chunks = [];
   let length = 0;
   // Keep the socket open so validation errors can be sent back to the client.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -115,20 +117,32 @@ async function prepareRequestBody(req, config, telemetry) {
     if (length > limit) {
       throw tooLarge();
     }
-    chunks.push(chunk);
+    hash.update(chunk);
+    // Keep exact wire bytes for unmodified requests only. Once an old image
+    // is discarded, never retain that history a second time in raw buffers.
+    try {
+      if (parser?.write(chunk)) chunks = null;
+    } catch {
+      throw new RequestBodyError(400, "Invalid JSON inference request");
+    }
+    chunks?.push(chunk);
   }
-  const body = Buffer.concat(chunks, length);
-  telemetry.requestBody(body);
-  let payload;
+  telemetry.requestBody(length, hash.digest("hex"));
+  let body, payload, turnStart;
   try {
-    payload = JSON.parse(body.toString("utf8"));
+    if (parser) {
+      ({ payload, turnStart } = parser.end());
+    } else {
+      body = Buffer.concat(chunks, length);
+      payload = JSON.parse(body.toString("utf8"));
+    }
   } catch {
     throw new RequestBodyError(400, "Invalid JSON inference request");
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new RequestBodyError(400, "Inference request must be a JSON object");
   }
-  telemetry.requestPayload(payload, body.length, body);
+  telemetry.requestPayload(payload, length);
   const changes = [];
   const sticky = config.stickyHighModels?.includes(payload.model);
   if (sticky && pathname === "/openai/v1/responses") {
@@ -142,10 +156,11 @@ async function prepareRequestBody(req, config, telemetry) {
     changes.push({ action: "sticky_high", path: "reasoning_effort" });
   }
   let claude, gemini;
-  if (native && pathname === "/openai/v1/responses") {
-    const images = omitPreviousTurnImages(payload);
+  if (parser) {
+    const images = omitPreviousTurnImages(payload, turnStart);
     payload = images.payload;
     changes.push(...images.changes);
+    await compressImages(payload, changes);
     const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload)
       : isGeminiModel(payload.model) ? adaptGeminiRequest(payload) : adaptCopilotResponses(payload);
     if (isClaudeModel(payload.model)) claude = adapted;
@@ -153,17 +168,18 @@ async function prepareRequestBody(req, config, telemetry) {
     payload = adapted.payload;
     changes.push(...adapted.changes);
   }
-  const rewritten = sticky || changes.length ? Buffer.from(JSON.stringify(payload)) : body;
-  telemetry.forwardedPayload(payload, rewritten.length, rewritten, claude?.effort ?? gemini?.effort);
-  if (native && rewritten.length > limit) throw tooLarge();
+  if (!chunks || changes.length) body = Buffer.from(JSON.stringify(payload));
+  else body ??= Buffer.concat(chunks, length);
+  telemetry.forwardedPayload(payload, body.length, body, claude?.effort ?? gemini?.effort);
   telemetry.prepared(changes);
-  return { body: rewritten, claude, gemini };
+  return { body, payload, claude, gemini };
 }
 
 export function createProxyServer({ config, tokenManager, copilotClient, logger = console, requestImpl = undiciRequest }) {
   if (config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct" && !copilotClient) {
     throw new Error("Native Copilot configuration requires a native Copilot client");
   }
+  const compressImages = createImageCompressor();
   return http.createServer(async (req, res) => {
     let telemetry;
     const copilotInference = config.upstreamProvider === "github-copilot" && req.method === "POST"
@@ -250,7 +266,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         throw new RequestBodyError(405, "Method not supported for this native Copilot endpoint");
       }
       const upstreamUrl = getUpstreamUrl(req.url, config);
-      const { body, claude, gemini } = await prepareRequestBody(req, config, telemetry);
+      const { body, payload, claude, gemini } = await prepareRequestBody(req, config, telemetry, compressImages);
       telemetry.stage("authentication");
       const token = tokenManager
         ? await tokenManager.getAccessToken()
@@ -269,7 +285,6 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
       };
       let upstream;
       if (copilotClient) {
-        const payload = Buffer.isBuffer(body) ? JSON.parse(body.toString("utf8")) : null;
         upstream = await copilotClient.request(claude ? "/v1/messages" : gemini ? "/chat/completions" : req.url, { ...options,
           stream: payload?.stream === true,
           hasImages: claude ? payload.messages.some(item => item.content.some(part => part.type === "image" || part.type === "document" || part.type === "tool_result" && part.content.some(p => p.type === "image")))
@@ -334,12 +349,10 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
       }
 
       if (error instanceof RequestBodyError || error instanceof ClaudeRequestError || error instanceof GeminiRequestError) {
-        const contextLengthExceeded = copilotInference && error instanceof RequestBodyError && error.statusCode === 413;
-        telemetry?.localStatus(contextLengthExceeded ? 400 : error.statusCode);
+        telemetry?.localStatus(error.statusCode);
         telemetry?.finish("request_error", error);
         req.resume();
-        if (contextLengthExceeded) writeContextLengthError(res, error.message);
-        else writeJson(res, error.statusCode, { error: "invalid_request", message: error.message });
+        writeJson(res, error.statusCode, { error: "invalid_request", message: error.message });
         return;
       }
 

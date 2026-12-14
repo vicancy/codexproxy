@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createInputReader } from "./response-input.js";
 import { request as undiciRequest } from "undici";
 import { copilotClientHeaders } from "./copilot-auth.js";
 import { isClaudeReasoning } from "./claude.js";
@@ -14,29 +15,84 @@ function isUserInput(item) {
     /^(?:# AGENTS\.md instructions\b|<user_instructions>|<environment_context>|<turn_aborted>|<external_browser_tabs>|<user_shell_command>|<skill(?:\s|>))/i.test(part.text.trimStart()));
 }
 
-export function omitPreviousTurnImages(payload) {
+export function imageField(item) {
+  if (item?.type === "function_call_output" || item?.type === "custom_tool_call_output") return "output";
+  if (item?.type === "message" || !item?.type && item?.role) return "content";
+}
+
+// Track the boundary in one forward pass. Until the next real user input,
+// tool screenshots and follow-up instructions can still belong to this turn.
+class InputTurns {
+  firstById = new Map();
+  groupStart;
+  start = 0;
+
+  visit(item, index) {
+    const id = item?.internal_chat_message_metadata_passthrough?.turn_id;
+    const tagged = typeof id === "string" && id.length > 0;
+    if (tagged && !this.firstById.has(id)) this.firstById.set(id, index);
+    if (!isUserInput(item)) {
+      if (item?.type !== "additional_tools" &&
+        !((!item?.type || item.type === "message") && ["user", "system", "developer"].includes(item?.role))) {
+        this.groupStart = undefined;
+      }
+      return;
+    }
+    // Without IDs, adjacent user messages can be separate attachments and text.
+    this.groupStart ??= index;
+    this.start = tagged ? this.firstById.get(id) : this.groupStart;
+    // An adjacent, untagged follow-up could still extend this group.
+    return Math.min(this.start, this.groupStart);
+  }
+}
+
+export function createResponsesParser() {
+  let turns, cursor = 0, droppedImages = false;
+  const reader = createInputReader((input, index) => {
+    if (index === 0) {
+      turns = new InputTurns();
+      cursor = 0;
+    }
+    const boundary = turns.visit(input[index], index);
+    if (boundary === undefined) return;
+    for (; cursor < boundary; cursor++) {
+      const item = input[cursor];
+      const field = imageField(item);
+      if (!field || !Array.isArray(item[field])) continue;
+      for (const part of item[field]) {
+        if (part?.type !== "input_image") continue;
+        // Release base64 now, but keep the original part type and field names
+        // for telemetry until the adapter substitutes the text placeholder.
+        if ("image_url" in part) part.image_url = undefined;
+        droppedImages = true;
+      }
+    }
+  });
+  return {
+    write(chunk) {
+      reader.write(chunk);
+      return droppedImages;
+    },
+    end() {
+      // Never forward a partially stripped image if a retired turn ID recurs.
+      return { payload: reader.end(), turnStart: Math.max(cursor, turns?.start ?? 0) };
+    }
+  };
+}
+
+export function omitPreviousTurnImages(payload, start) {
   const input = payload.input;
   if (!Array.isArray(input)) return { payload, changes: [] };
-  let start = input.findLastIndex(isUserInput);
-  if (start < 0) return { payload, changes: [] };
-  const turnId = input[start].internal_chat_message_metadata_passthrough?.turn_id;
-  if (typeof turnId === "string" && turnId) {
-    start = input.findIndex(item => item?.internal_chat_message_metadata_passthrough?.turn_id === turnId);
-  } else {
-    // Wire requests often omit turn IDs. Keep adjacent user inputs together:
-    // attachments and text can arrive as separate messages in the same turn.
-    for (let i = start - 1; i >= 0; i--) {
-      const item = input[i];
-      if (isUserInput(item)) start = i;
-      else if (item?.type !== "additional_tools" &&
-        !((!item?.type || item.type === "message") && ["user", "system", "developer"].includes(item?.role))) break;
-    }
+  if (start === undefined) {
+    const turns = new InputTurns();
+    input.forEach((item, index) => turns.visit(item, index));
+    start = turns.start;
   }
+  if (!start) return { payload, changes: [] };
   let count = 0;
   const rewritten = input.map((item, index) => {
     if (index >= start || !item) return item;
-    const field = ["function_call_output", "custom_tool_call_output"].includes(item.type) ? "output"
-      : item.type === "message" || !item.type && item.role ? "content" : null;
+    const field = imageField(item);
     if (!field || !Array.isArray(item[field]) || !item[field].some(part => part?.type === "input_image")) return item;
     return { ...item, [field]: item[field].map(part => {
       if (part?.type !== "input_image") return part;

@@ -6,9 +6,10 @@ import { gzipSync } from "node:zlib";
 import { mkdtemp, readFile, rm, stat, chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import sharp from "sharp";
 import { request } from "undici";
 import { CopilotTokenManager, loginCopilot, saveCopilotCredential, readCopilotCredential } from "../src/copilot-auth.js";
-import { adaptCopilotResponses, createCopilotClient, omitPreviousTurnImages } from "../src/copilot.js";
+import { adaptCopilotResponses, createCopilotClient, createResponsesParser, omitPreviousTurnImages } from "../src/copilot.js";
 import { loadConfig } from "../src/config.js";
 import { createProxyServer } from "../src/proxy.js";
 import { inspectRequest } from "../src/request-diagnostics.js";
@@ -276,8 +277,8 @@ test("native readiness failures and unsupported paths are explicit", async t => 
   assert.equal(method.status, 405);
 });
 
-test("native payload bounds apply to exact UTF-8 bytes before and after adaptation", async t => {
-  const body = JSON.stringify({ model: "gpt-6-astra", input: "你好" });
+test("an explicit incoming byte limit does not cap the adapted request", async t => {
+  const body = '{ "model": "gpt-6-astra", "input": "你好" }\n';
   for (const sticky of [false, true]) {
     let requests = 0;
     const records = [];
@@ -287,7 +288,10 @@ test("native payload bounds apply to exact UTF-8 bytes before and after adaptati
       logger: { info(record) { records.push(record); }, error(record) { records.push(record); } },
       copilotClient: { async request(path, options) {
         requests++;
-        assert.equal(Buffer.byteLength(options.body), Buffer.byteLength(body));
+        if (sticky) {
+          assert.ok(options.body.length > Buffer.byteLength(body));
+          assert.equal(JSON.parse(options.body).reasoning.effort, "high");
+        } else assert.equal(options.body.toString(), body);
         return { statusCode: 200, headers: { "content-type": "application/json" },
           body: (async function* () { yield "{}"; })() };
       } } });
@@ -296,13 +300,12 @@ test("native payload bounds apply to exact UTF-8 bytes before and after adaptati
     const response = await fetch(`http://127.0.0.1:${proxy.address().port}/openai/v1/responses`, {
       method: "POST", headers: { "content-type": "application/json" }, body
     });
-    const result = await response.json();
-    assert.equal(response.status, sticky ? 400 : 200);
-    if (sticky) assert.equal(result.error.code, "context_length_exceeded");
-    assert.equal(requests, sticky ? 0 : 1);
+    await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(requests, 1);
     const completed = records.findLast(record => record.event === "request.completed");
     assert.equal(completed.client_status_code, response.status);
-    if (sticky) assert.equal(completed.error_origin, "local_validation");
+    assert.equal(completed.request.body_bytes, Buffer.byteLength(body));
   }
 });
 
@@ -360,6 +363,164 @@ test("images are retained when there is no user boundary or only one user turn",
     const payload = { input };
     assert.deepEqual(omitPreviousTurnImages(payload), { payload, changes: [] });
   }
+});
+
+test("streaming releases old data before EOF and preserves same-turn steering and screenshots", () => {
+  const image = { type: "input_image", image_url: "data:image/png;base64,YQ==" };
+  const id = turn_id => ({ internal_chat_message_metadata_passthrough: { turn_id } });
+  const input = [
+    { role: "user", content: [image] },
+    { type: "function_call_output", call_id: "old", output: [image] },
+    { role: "user", content: [image], ...id("current") },
+    { type: "custom_tool_call_output", call_id: "current", output: [image], ...id("current") },
+    { role: "user", content: '\ufeff继续 🖼️ "],\\"', ...id("current") },
+    { role: "user", content: "<environment_context>state</environment_context>" }
+  ];
+  const parser = createResponsesParser();
+  const prefix = '{"tags":[1,2],"in\\u0070ut":' + JSON.stringify(input).slice(0, -1);
+  let changed = false;
+  for (const byte of Buffer.from(prefix)) changed = parser.write(Buffer.from([byte]));
+  assert.equal(changed, true);
+  const tools = [{ name: "example", input: [{ role: "user", content: [image] }] }];
+  parser.write(Buffer.from('],"tools":' + JSON.stringify(tools) + '}'));
+  const { payload, turnStart } = parser.end();
+  assert.equal(payload.input[0].content[0].image_url, undefined);
+  assert.equal(payload.input[1].output[0].image_url, undefined);
+  const filtered = omitPreviousTurnImages(payload, turnStart);
+  assert.equal(filtered.changes[0].count, 2);
+  assert.deepEqual(filtered.payload.input.slice(2), input.slice(2));
+  assert.deepEqual(filtered.payload.tags, [1, 2]);
+  assert.deepEqual(filtered.payload.tools, tools);
+});
+
+test("streamed input arrays keep JSON semantics, including empty arrays and malformed tails", () => {
+  for (const body of [
+    '{"input":[ \r\n ],"tools":[[1,2]]}',
+    '{"input":[null,[{"a":[3,4]}],"x,y",true,2.34e-4],"meta":{"input":[1]}}',
+    '{"input":"[not,an,array]","x:y":[]}',
+    '{"input":[1,2],"input":[3]}'
+  ]) {
+    const parser = createResponsesParser();
+    parser.write(Buffer.from(body));
+    assert.deepEqual(parser.end().payload, JSON.parse(body));
+  }
+  for (const body of ['{"input":[,]}', '{"input":[{},]}', '{"input":[1,,2]}', '{"input":[1 2]}',
+    '{"input":[{"role":"user"}', '{"input":[1]}garbage', '{"input":["unterminated]}']) {
+    const parser = createResponsesParser();
+    assert.throws(() => { parser.write(Buffer.from(body)); parser.end(); }, SyntaxError);
+  }
+});
+
+test("native forwarding compresses all retained PNGs once and only when smaller", async t => {
+  const captured = [], records = [];
+  const proxy = createProxyServer({
+    config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
+    logger: { info: r => records.push(r), error: r => records.push(r) },
+    copilotClient: { async request(path, options) {
+      captured.push(options);
+      return { statusCode: 200, headers: { "content-type": "application/json" }, body: ["{}"] };
+    } }
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  const url = `http://127.0.0.1:${proxy.address().port}/openai/v1/responses`;
+  const image = image_url => ({ type: "input_image", image_url, detail: "original" });
+  const png = async (color, alpha = 1, width = 96, height = 48) => {
+    const data = await sharp({ create: { width, height, channels: 4,
+      background: { r: color, g: 100, b: 200, alpha } } }).png({ compressionLevel: 0 }).toBuffer();
+    return image("data:image/png;base64," + data.toString("base64"));
+  };
+  const unchanged = [await png(40, 0.5), await png(50, 1, 1, 1), image("data:image/png;base64,iVBORw0KGgo="),
+    image("https://example.com/screenshot.png"), image("data:image/jpeg;base64,YQ==")];
+  const input = [
+    { role: "user", content: [await png(0)] }, { role: "assistant", content: "OK" },
+    { role: "user", content: [await png(10)] },
+    { type: "function_call_output", output: [await png(20), ...unchanged] },
+    { type: "custom_tool_call_output", output: [{ type: "input_text", text: "new" }, await png(30)] }
+  ];
+  const body = JSON.stringify({ model: "gpt-6.3-astra", input });
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
+    await response.text();
+    assert.equal(response.status, 200);
+    const forwarded = captured[i].body;
+    assert.ok(forwarded.length < Buffer.byteLength(body));
+    assert.equal(Number(captured[i].headers["content-length"]), forwarded.length);
+    const items = JSON.parse(forwarded).input;
+    assert.equal(items[0].content[0].type, "input_text");
+    assert.deepEqual(items[3].output.slice(1), unchanged);
+    assert.deepEqual(items[4].output[0], input[4].output[0]);
+    for (const part of [items[2].content[0], items[3].output[0], items[4].output[1]]) {
+      assert.equal(part.detail, "original");
+      assert.match(part.image_url, /^data:image\/jpeg;base64,/);
+      const { format, width, height } = await sharp(Buffer.from(part.image_url.split(",")[1], "base64")).metadata();
+      assert.deepEqual([format, width, height], ["jpeg", 96, 48]);
+    }
+    const prepared = records.findLast(r => r.event === "request.prepared");
+    const change = prepared.changes.find(c => c.action === "compress_png_to_jpeg");
+    assert.equal(change.count, 3);
+    assert.ok(change.saved_bytes > 0);
+    assert.equal(prepared.request.body_bytes, Buffer.byteLength(body));
+    assert.equal(prepared.request.forwarded_body_bytes, forwarded.length);
+    if (i) {
+      assert.ok(change.cache_hits >= 3);
+      assert.deepEqual(forwarded, captured[0].body);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(records), /data:image/);
+});
+
+test("native requests larger than 32 MiB reach the upstream with original and forwarded telemetry", async t => {
+  const records = [], captured = [];
+  const proxy = createProxyServer({
+    config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
+    logger: { info: record => records.push(record), error: record => records.push(record) },
+    copilotClient: { async request(path, options) {
+      captured.push(options);
+      return { statusCode: 200, headers: { "content-type": "application/json" },
+        body: (async function* () { yield "{}"; })() };
+    } }
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  const url = 'http://127.0.0.1:' + proxy.address().port + '/openai/v1/responses';
+  const old = Buffer.from('{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,' +
+    "A".repeat(1024 * 1024) + '"}]},{"role":"assistant","content":"OK"},');
+  const current = { role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,Yg==" }] };
+  const parts = [Buffer.from('{"model":"gpt-6-astra","input":['), ...Array(33).fill(old),
+    Buffer.from(JSON.stringify(current) + ']}')];
+  const bytes = parts.reduce((sum, part) => sum + part.length, 0);
+  const digest = parts.reduce((hash, part) => hash.update(part), createHash("sha256")).digest("hex");
+  for (const chunked of [false, true]) {
+    const headers = { "content-type": "application/json" };
+    if (!chunked) headers["content-length"] = String(bytes);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request(url, { method: "POST", headers }, res => {
+        res.resume(); res.on("error", reject); res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      for (const part of parts) req.write(part);
+      req.end();
+    });
+    assert.equal(status, 200);
+    const { body, hasImages } = captured.at(-1);
+    assert.ok(body.length < 10000);
+    assert.equal(hasImages, true);
+    assert.deepEqual(JSON.parse(body).input.at(-1), current);
+    const prepared = records.findLast(r => r.event === "request.prepared");
+    assert.equal(prepared.request.body_bytes, bytes);
+    assert.equal(prepared.request_body_sha256, digest);
+    assert.equal(prepared.request.forwarded_body_bytes, body.length);
+    assert.equal(prepared.forwarded_body_sha256, createHash("sha256").update(body).digest("hex"));
+    assert.equal(prepared.request_shape.content_parts.types.input_image, 34);
+    assert.equal(prepared.forwarded_shape.content_parts.types.input_image, 1);
+    assert.equal(prepared.changes.find(c => c.action === "omit_previous_turn_images").count, 33);
+  }
+  const invalid = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+    body: '{"input":[{"role":"user","content":[{"type":"input_image"}]},{"role":"assistant"},{"role":"user","content":"new"}]' });
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, "invalid_request");
+  assert.equal(captured.length, 2);
 });
 
 for (const [model, chunked] of [["gpt-6-astra", false], ["claude-opus-5.5", true]]) {
@@ -462,7 +623,7 @@ for (const model of ["gpt-6-astra", "claude-opus-5.5", "gemini-3.1-pro"]) {
   });
 }
 
-test("the configurable local safety limit also returns a recoverable context error", async t => {
+test("an explicit local limit returns 413, not a fabricated model context error", async t => {
   let attempts = 0;
   const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct",
     STICKY_HIGH_MAX_BODY_BYTES: "128" }), logger: quiet,
@@ -472,8 +633,8 @@ test("the configurable local safety limit also returns a recoverable context err
   const url = `http://127.0.0.1:${proxy.address().port}/openai/v1/responses`;
   const body = JSON.stringify({ model: "gpt-6-astra", input: "x".repeat(256) });
   const fixed = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
-  assert.equal(fixed.status, 400);
-  assert.equal((await fixed.json()).error.code, "context_length_exceeded");
+  assert.equal(fixed.status, 413);
+  assert.equal((await fixed.json()).error, "invalid_request");
   const chunked = await new Promise((resolve, reject) => {
     const req = http.request(url, { method: "POST", headers: { "content-type": "application/json" } }, res => {
       let text = ""; res.on("data", chunk => text += chunk); res.on("error", reject);
@@ -481,9 +642,9 @@ test("the configurable local safety limit also returns a recoverable context err
     });
     req.on("error", reject); req.write(body.slice(0, 40)); req.end(body.slice(40));
   });
-  assert.equal(chunked.status, 400);
-  assert.equal(chunked.body.error.code, "context_length_exceeded");
-  assert.match(chunked.body.error.message, /STICKY_HIGH_MAX_BODY_BYTES/);
+  assert.equal(chunked.status, 413);
+  assert.equal(chunked.body.error, "invalid_request");
+  assert.match(chunked.body.message, /STICKY_HIGH_MAX_BODY_BYTES/);
   assert.equal(attempts, 0);
 });
 

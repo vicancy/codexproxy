@@ -127,10 +127,10 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
   };
   emit("request.started");
 
-  function requestBody(body) {
-    request.body_bytes = request.forwarded_body_bytes = Buffer.byteLength(body);
+  function requestBody(bytes, digest) {
+    request.body_bytes = request.forwarded_body_bytes = bytes;
     request.metadata_status = "invalid_json";
-    originalHash = forwardedHash = hash(body);
+    originalHash = forwardedHash = digest;
   }
 
   function requestPayload(payload, bytes, body) {
