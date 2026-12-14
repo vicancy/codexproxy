@@ -108,6 +108,19 @@ curl --fail-with-body -sS http://127.0.0.1:17777/readyz
 
 服务会立即启动并随 WSL 启动。以后修改 `/etc/default/codexproxy` 后，执行 `sudo systemctl restart codexproxy.service` 生效；重启会中断进行中的请求。
 
+### 从 Windows 更新已运行的 WSL 代理
+
+在 Windows 项目目录中双击 `scripts\apply-wsl.cmd`，或在 PowerShell 中执行：
+
+```powershell
+npm run apply:wsl -- --dry-run   # 预览差异并测试，不安装、不重启
+npm run apply:wsl               # 备份、应用、重启并检查 /healthz
+```
+
+默认 WSL 发行版中需已运行 `codexproxy.service`，WSL 默认用户需为服务用户，重启时可能提示输入 sudo 密码。自定义端口可加 `-- --port=17778`。重启前请等当前请求结束。
+
+脚本只更新 Windows 工作区的 `src/*.js`（含未提交和新增文件），不删除 WSL 文件，不改 Dashboard、配置、依赖或 Git 历史。无变化时不重启；依赖锁文件不一致或检测到 WSL 独立修改时停止。重启或健康检查失败会尝试恢复旧版，备份默认保存在 WSL 的 `~/.local/state/codexproxy/apply/`。
+
 ## 连接 Codex
 
 编辑 **运行 Codex 的系统**中的 `~/.codex/config.toml`：Windows 桌面端通常为 `%USERPROFILE%\.codex\config.toml`，WSL CLI 为 WSL 用户目录下的配置。
