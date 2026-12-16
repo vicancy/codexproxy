@@ -145,6 +145,18 @@ requires_openai_auth = false
 
 重新加载 Codex 并选择账户可用的模型。Azure 模式下，模型名使用对应的部署名称。切换 Azure / Copilot 后新建会话。
 
+### WebSocket 增量传输（可选，Copilot 直连 GPT）
+
+更新依赖并重启代理后，在 Codex **当前使用的** `[model_providers.<名称>]` 表中添加以下配置，重新打开客户端并新建会话。删除该行或改为 `false` 可恢复 HTTP。
+
+```toml
+supports_websockets = true
+```
+
+同一条连接上，Codex 可用 `previous_response_id` 只发送新增输入。首条请求、连接重建或历史改变时仍可能发送完整上下文。代理在本地应答空预热，不保存历史，不自动重放已发往上游的推理请求。Claude、Gemini、Azure、Copilot bridge 和启用 `COPILOT_OMIT_PREVIOUS_TURN_IMAGES=true` 的配置继续使用 HTTP；不支持的升级返回 426，让 Codex 回退。图片生成和编辑接口不变。
+
+检查 `request.completed` 的 `transport: "websocket"`、`websocket.mode`（`full` 或 `delta`）和 `request.forwarded_body_bytes`。运行 `npm run copilot:verify:ws` 可通过独立的本地代理验证图片、工具续接和重连；使用合成图片，默认模型为 `gpt-6.3-astra`，可用 `COPILOT_VERIFY_MODEL` 指定支持 WebSocket 的 GPT 模型。该检查会消耗真实推理额度。
+
 ## 从 Copilot 获取模型列表
 
 先完成上面的 **Copilot 直连**和 **连接 Codex**配置。模型列表、名称、思考等级和上下文上限从当前 Copilot 账户动态获取；Claude 和 Gemini 使用同一个 API 地址，无需另起服务。

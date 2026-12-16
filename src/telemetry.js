@@ -104,13 +104,14 @@ function identifyClient(headers = {}) {
   return { client_app: "unknown", client_app_source: "unknown" };
 }
 
-export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provider = "azure", transport } = {}) {
+export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provider = "azure", transport, websocket } = {}) {
   const started = performance.now();
   // Identify the caller before upstream adapters rewrite client headers. Never retain raw headers.
   const common = { ...identifyClient(req.headers), provider, provider_source: "config",
     request_id: randomUUID(), started_at: new Date().toISOString(), method: req.method,
     path: req.url.split("?")[0], ...(transport ? { transport } : {}),
-    client_session_id: uuid(req.headers?.session_id ?? req.headers?.["x-codex-session-id"]),
+    ...(websocket ? { websocket } : {}),
+    client_session_id: uuid(req.headers?.session_id ?? req.headers?.["x-codex-session-id"] ?? req.headers?.["session-id"]),
     client_request_id: uuid(req.headers?.["x-client-request-id"] ?? req.headers?.["x-request-id"]) };
   const request = { model: null, stream: null, requested_reasoning_effort: null, reasoning_effort: null,
     max_output_tokens: null, max_completion_tokens: null, max_tokens: null, input_items: null, tool_count: null,
@@ -181,7 +182,7 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
     // Non-streaming bodies have no observable first-token time and remain unknown.
     const textDelta = event === "response.output_text.delta" && typeof payload.delta === "string" && payload.delta.length > 0;
     const chatText = Array.isArray(payload.choices) && payload.choices.some(choice => typeof choice.delta?.content === "string" && choice.delta.content.length > 0);
-    if (parser?.sse && response.first_text_ms === null && (textDelta || chatText)) response.first_text_ms = Math.round(performance.now() - started);
+    if ((parser?.sse || websocket) && response.first_text_ms === null && (textDelta || chatText)) response.first_text_ms = Math.round(performance.now() - started);
     const knownEvents = ["response.created", "response.in_progress", "response.completed", "response.failed",
       "response.incomplete", "response.cancelled", "response.output_item.added", "response.output_item.done",
       "response.output_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "error"];
@@ -220,7 +221,7 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
     // content type. Parse bounded error bodies without ever logging raw text.
     const sse = type.includes("text/event-stream"), json = type.includes("json") || statusCode >= 400;
     response.observation = encoding !== "identity" ? "encoded_body" : sse || json ? "observing" : "unsupported_content_type";
-    if (response.observation === "observing") parser = createResponseObserver({ sse, limit, payload: observePayload,
+    if (!websocket && response.observation === "observing") parser = createResponseObserver({ sse, limit, payload: observePayload,
       problem: reason => { response.observation = reason; } });
     emit("response.headers", "info", { request: { ...request }, status_code: statusCode,
       headers_ms: response.headers_ms, rate_limits: { ...response.rate_limits },
@@ -230,6 +231,15 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
     if (response.first_byte_ms === null) response.first_byte_ms = Math.round(performance.now() - started);
     response.bytes += Buffer.byteLength(value);
     try { parser?.push(value); } catch { response.observation = "parse_error"; parser = null; }
+  }
+  function frame(event, bytes) {
+    // A WebSocket frame is already decoded; don't build and reparse synthetic SSE.
+    if (response.first_byte_ms === null) {
+      headers(Number.isInteger(event.status) ? event.status : 200, { ...event.headers, "content-type": "application/json" });
+      response.first_byte_ms = response.headers_ms;
+    }
+    response.bytes += bytes;
+    try { observePayload(event); } catch { response.observation = "parse_error"; }
   }
   function finish(outcome, error) {
     if (ended) return;
@@ -261,7 +271,7 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
       ...(requestShape ? { request_shape: requestShape, forwarded_shape: forwardedShape ?? requestShape,
         request_diagnostics: requestDiagnostics } : {}) });
   }
-  return { requestPayload, requestBody, forwardedPayload, observeRequest, headers, chunk, finish, prepared,
+  return { requestPayload, requestBody, forwardedPayload, observeRequest, headers, chunk, frame, finish, prepared,
     requestId: common.request_id,
     route(host, model) {
       common.upstream = host;

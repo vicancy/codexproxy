@@ -12,11 +12,13 @@
     "usage": "node scripts/usage-report.mjs",
     "dashboard": "node scripts/dashboard.mjs",
     "copilot:login": "node scripts/copilot-login.mjs",
-    "copilot:verify": "node scripts/verify-copilot.mjs"
+    "copilot:verify": "node scripts/verify-copilot.mjs",
+    "copilot:verify:ws": "node scripts/verify-copilot-websocket.mjs"
   },
   "dependencies": {
     "@azure/identity": "^4.13.0",
     "sharp": "^0.35.6",
-    "undici": "^7.16.0"
+    "undici": "^7.16.0",
+    "ws": "^8.23.1"
   }
 }

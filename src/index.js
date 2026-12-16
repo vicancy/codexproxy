@@ -55,6 +55,7 @@ server.listen(config.listenPort, config.listenHost, () => {
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     logger.info({ signal }, "Received shutdown signal");
+    server.closeWebSockets();
     server.close(() => {
       logger.info({}, "Server closed");
       process.exit(0);

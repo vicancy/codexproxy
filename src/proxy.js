@@ -11,6 +11,7 @@ import { adaptGeminiRequest, adaptGeminiUpstream, GeminiRequestError, isGeminiMo
 import { createTelemetry } from "./telemetry.js";
 import { adaptCopilotResponses, createResponsesParser, omitPreviousTurnImages } from "./copilot.js";
 import { createImageCompressor } from "./copilot-images.js";
+import { attachCopilotWebSocket } from "./copilot-websocket.js";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { buildCopilotModelCatalog, validateCodexCatalog } from "./model-catalog.js";
@@ -119,6 +120,29 @@ class RequestBodyError extends Error {
   }
 }
 
+function setHighEffort(payload, changes) {
+  if (payload.reasoning != null && (typeof payload.reasoning !== "object" || Array.isArray(payload.reasoning))) {
+    throw new RequestBodyError(400, "reasoning must be a JSON object");
+  }
+  payload.reasoning = { ...payload.reasoning, effort: "high" };
+  changes.push({ action: "sticky_high", path: "reasoning.effort" });
+}
+
+async function prepareNativeResponses(payload, changes, config, compressImages, turnStart = 0) {
+  if (config.stickyHighModels?.includes(payload.model)) setHighEffort(payload, changes);
+  if (turnStart > 0) {
+    const images = omitPreviousTurnImages(payload, turnStart);
+    payload = images.payload;
+    changes.push(...images.changes);
+  }
+  await compressImages(payload, changes);
+  const claude = isClaudeModel(payload.model) ? adaptClaudeRequest(payload) : undefined;
+  const gemini = isGeminiModel(payload.model) ? adaptGeminiRequest(payload) : undefined;
+  const adapted = claude ?? gemini ?? adaptCopilotResponses(payload);
+  changes.push(...adapted.changes);
+  return { payload: adapted.payload, claude, gemini };
+}
+
 async function prepareRequestBody(req, config, telemetry, compressImages) {
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
   const pathname = req.url.split("?")[0].replace(/\/$/, "");
@@ -183,31 +207,16 @@ async function prepareRequestBody(req, config, telemetry, compressImages) {
   }
   telemetry.requestPayload(payload, length);
   const changes = [];
-  const sticky = config.stickyHighModels?.includes(payload.model);
-  if (sticky && pathname === "/openai/v1/responses") {
-    if (payload.reasoning != null && (typeof payload.reasoning !== "object" || Array.isArray(payload.reasoning))) {
-      throw new RequestBodyError(400, "reasoning must be a JSON object");
-    }
-    payload.reasoning = { ...payload.reasoning, effort: "high" };
-    changes.push({ action: "sticky_high", path: "reasoning.effort" });
-  } else if (sticky) {
-    payload.reasoning_effort = "high";
-    changes.push({ action: "sticky_high", path: "reasoning_effort" });
-  }
   let claude, gemini;
   if (parser) {
-    if (turnStart > 0) {
-      const images = omitPreviousTurnImages(payload, turnStart);
-      payload = images.payload;
-      changes.push(...images.changes);
+    ({ payload, claude, gemini } = await prepareNativeResponses(payload, changes, config, compressImages, turnStart));
+  } else if (config.stickyHighModels?.includes(payload.model)) {
+    if (pathname === "/openai/v1/responses") {
+      setHighEffort(payload, changes);
+    } else {
+      payload.reasoning_effort = "high";
+      changes.push({ action: "sticky_high", path: "reasoning_effort" });
     }
-    await compressImages(payload, changes);
-    const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload)
-      : isGeminiModel(payload.model) ? adaptGeminiRequest(payload) : adaptCopilotResponses(payload);
-    if (isClaudeModel(payload.model)) claude = adapted;
-    if (isGeminiModel(payload.model)) gemini = adapted;
-    payload = adapted.payload;
-    changes.push(...adapted.changes);
   }
   if (!chunks || changes.length) body = Buffer.from(JSON.stringify(payload));
   else body ??= Buffer.concat(chunks, length);
@@ -221,7 +230,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, routeTa
     throw new Error("Native Copilot configuration requires a native Copilot client");
   }
   const compressImages = createImageCompressor();
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     let telemetry;
     const copilotInference = config.upstreamProvider === "github-copilot" && req.method === "POST"
       && req.url?.split("?")[0] === "/openai/v1/responses";
@@ -430,4 +439,9 @@ export function createProxyServer({ config, tokenManager, copilotClient, routeTa
       });
     }
   });
+  attachCopilotWebSocket(server, {
+    config, copilotClient, logger,
+    prepare: (payload, changes) => prepareNativeResponses(payload, changes, config, compressImages)
+  });
+  return server;
 }

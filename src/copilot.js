@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createInputReader } from "./response-input.js";
 import { request as undiciRequest } from "undici";
+import WebSocket from "ws";
 import { copilotClientHeaders } from "./copilot-auth.js";
 import { isClaudeReasoning } from "./claude.js";
 import { isGeminiReasoning } from "./gemini.js";
@@ -200,7 +201,26 @@ export function createCopilotClient({ config, tokenManager, requestImpl = undici
     return { ok: upstream.statusCode === 200, provider: "github-copilot", transport: "direct",
       statusCode: upstream.statusCode };
   }
-  return { request, checkReady, baseUrl };
+  async function openWebSocket(signal) {
+    const url = new URL("/responses", baseUrl);
+    url.protocol = "wss:";
+    const id = randomUUID();
+    const token = await tokenManager.getAccessToken();
+    signal.throwIfAborted();
+    // The connection may receive its first tool image several requests later.
+    // Only send proxy-owned headers; the incoming upgrade belongs to Codex.
+    return new WebSocket(url, {
+      signal, handshakeTimeout: config.upstreamHeadersTimeoutMs,
+      headers: {
+        ...copilotClientHeaders, authorization: `Bearer ${token}`,
+        "copilot-integration-id": "vscode-chat", "openai-intent": "conversation-panel",
+        "x-github-api-version": "2025-05-01", "x-interaction-id": randomUUID(),
+        "x-request-id": id, "x-agent-task-id": id, "x-interaction-type": "conversation-panel",
+        "copilot-vision-request": "true"
+      }
+    });
+  }
+  return { request, checkReady, openWebSocket, baseUrl };
 }
 
 function safeRequestId(value) {

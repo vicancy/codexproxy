@@ -3,19 +3,9 @@ import { StringDecoder } from "node:string_decoder";
 // Some upstreams return a different ID for the same message on every SSE event.
 // Keep the first ID for each output slot so clients can reconcile deltas with
 // the completed message. Preserve upstream IDs for subsequent conversation input.
-export async function* normalizeResponseMessageIds(body) {
-  const decoder = new StringDecoder("utf8");
+export function createMessageIdNormalizer() {
   const messageIds = new Map();
-  let pending = "";
-
-  function rewrite(frame) {
-    const lines = frame.split(/\r\n|\r|\n/);
-    const data = lines.filter(line => line.startsWith("data:"))
-      .map(line => line.slice(5).replace(/^ /, "")).join("\n");
-    let event;
-    try { event = JSON.parse(data); } catch { return frame; }
-    if (!event || typeof event !== "object") return frame;
-
+  return function normalize(event) {
     let changed = false;
     const setId = (object, key, id) => {
       if (typeof object?.[key] === "string" && object[key] !== id) {
@@ -42,7 +32,24 @@ export async function* normalizeResponseMessageIds(body) {
         }
       });
     }
-    if (!changed) return frame;
+    return changed;
+  };
+}
+
+export async function* normalizeResponseMessageIds(body) {
+  const decoder = new StringDecoder("utf8");
+  const normalize = createMessageIdNormalizer();
+  let pending = "";
+
+  function rewrite(frame) {
+    const lines = frame.split(/\r\n|\r|\n/);
+    const data = lines.filter(line => line.startsWith("data:"))
+      .map(line => line.slice(5).replace(/^ /, "")).join("\n");
+    let event;
+    try { event = JSON.parse(data); } catch { return frame; }
+    if (!event || typeof event !== "object") return frame;
+
+    if (!normalize(event)) return frame;
 
     // Retain comments and event/id/retry fields; multiline data becomes one line.
     const newline = frame.match(/\r\n|\r|\n/)?.[0] ?? "\n";
