@@ -4,12 +4,28 @@ const DEFAULTS = {
   LISTEN_PORT: "17777",
   UPSTREAM_AOAI_BASE_URL: "https://pmagent2.openai.azure.com/openai/v1",
   COPILOT_PROXY_BASE_URL: "http://127.0.0.1:4141/v1",
+  MODEL_ROUTES_FILE: "/etc/codexproxy/model-routes.json",
   AZURE_OPENAI_SCOPE: "https://cognitiveservices.azure.com/.default",
   TOKEN_REFRESH_BUFFER_MS: String(5 * 60 * 1000),
-  UPSTREAM_HEADERS_TIMEOUT_MS: String(30 * 1000),
-  UPSTREAM_BODY_TIMEOUT_MS: String(10 * 60 * 1000),
+  UPSTREAM_HEADERS_TIMEOUT_MS: String(10 * 60 * 1000),
+  UPSTREAM_BODY_TIMEOUT_MS: String(30 * 60 * 1000),
   STICKY_HIGH_MODELS: ""
 };
+
+// Accepts either a bare resource origin or a URL that already ends with /openai/v1.
+export function normalizeBaseUrl(raw, name) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${name} must be an absolute URL, got: ${raw}`);
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error(`${name} must be an absolute URL, got: ${raw}`);
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  return `${url.origin}${pathname === "" ? "/openai/v1" : pathname}`;
+}
 
 function parsePositiveInt(env, name, fallback) {
   const raw = env[name] ?? fallback;
@@ -37,7 +53,7 @@ export function loadConfig(env = process.env) {
   const upstreamBaseUrl = nativeCopilot
     ? copilotAccountType === "individual" ? "https://api.githubcopilot.com" : `https://api.${copilotAccountType}.githubcopilot.com`
     : upstreamProvider === "github-copilot" ? env.COPILOT_PROXY_BASE_URL ?? DEFAULTS.COPILOT_PROXY_BASE_URL
-    : env.UPSTREAM_AOAI_BASE_URL ?? DEFAULTS.UPSTREAM_AOAI_BASE_URL;
+    : normalizeBaseUrl(env.UPSTREAM_AOAI_BASE_URL ?? DEFAULTS.UPSTREAM_AOAI_BASE_URL, "UPSTREAM_AOAI_BASE_URL");
   if (!/^https?:\/\//.test(upstreamBaseUrl)) {
     throw new Error(`${upstreamProvider === "github-copilot" ? "COPILOT_PROXY_BASE_URL" : "UPSTREAM_AOAI_BASE_URL"} must be an absolute URL, got: ${upstreamBaseUrl}`);
   }
@@ -69,6 +85,7 @@ export function loadConfig(env = process.env) {
     listenHost,
     listenPort,
     upstreamBaseUrl,
+    modelRoutesFile: env.MODEL_ROUTES_FILE || DEFAULTS.MODEL_ROUTES_FILE,
     copilotProxyApiKey,
     scope,
     tokenRefreshBufferMs,

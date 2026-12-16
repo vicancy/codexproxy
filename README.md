@@ -99,6 +99,12 @@ UPSTREAM_PROVIDER=azure
 UPSTREAM_AOAI_BASE_URL=https://YOUR_RESOURCE.openai.azure.com/openai/v1
 ```
 
+可选：按模型选择不同的 Azure 资源。编辑 `/etc/codexproxy/model-routes.json`（可用 `MODEL_ROUTES_FILE` 指定其他路径），格式见 [路由示例](deploy/model-routes.example.json)。`baseUrl` 可以是资源根地址或带 `/openai/v1` 的地址。只配置你信任且有权访问的 Azure 资源。
+
+- 按 JSON 请求的 `model` 匹配，不区分大小写。未匹配、无法解析或没有请求体时仍用默认资源。Copilot 不使用此路由表。
+- 仅在有路由规则时才为匹配模型缓冲 JSON 请求，压缩请求解码后仅用于匹配。文件缺失或 `routes` 为空表示无覆盖。
+- 文件修改后自动重载。启动时配置无效会报错退出；运行中修改无效会记录错误并沿用上一次有效配置。查看 `request.completed` 的 `upstream` 可确认实际目标。
+
 ### 启动服务
 
 ```bash
@@ -240,7 +246,8 @@ journalctl -u codexproxy-dashboard.service -n 50 --no-pager
 | 问题 | 处理方式 |
 | --- | --- |
 | `/readyz` 返回 503 | Azure 模式下以运行服务的用户执行 `az login`；Copilot 直连模式下执行 `npm run copilot:login`，再重试。 |
-| `Headers Timeout Error` | 在 `/etc/default/codexproxy` 设置 `UPSTREAM_HEADERS_TIMEOUT_MS=300000`，再重启代理。默认等待响应头 30 秒；该配置改为 5 分钟。 |
+| `Headers Timeout Error` | 检查 `UPSTREAM_HEADERS_TIMEOUT_MS`（等待响应头，默认 10 分钟）和 `UPSTREAM_BODY_TIMEOUT_MS`（响应体数据间的空闲超时，默认 30 分钟）。已有显式配置优先，修改后重启代理。 |
+| 上游断流 | 发送正文前失败返回 502 JSON；已开始传输时代理中断连接，客户端应检查响应体是否完整。 |
 | Dashboard 打不开 | 确认 Dashboard 已启动，使用 `http://localhost:17779`，检查 WSL localhost 转发是否启用。 |
 | Dashboard 没有数据 | 先通过代理发起并完成一次模型请求；Dashboard 读取 `codexproxy.service` 的日志。 |
 | 端口被占用（`EADDRINUSE`） | 停止同端口的手动进程，或修改代理的 `LISTEN_PORT` / Dashboard 的 `DASHBOARD_PORT`，并同步修改客户端地址。 |

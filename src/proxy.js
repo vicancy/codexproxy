@@ -1,4 +1,6 @@
 import http from "node:http";
+import zlib from "node:zlib";
+import { buffer } from "node:stream/consumers";
 import { createHash } from "node:crypto";
 import { URL } from "node:url";
 import { request as undiciRequest } from "undici";
@@ -12,6 +14,8 @@ import { createImageCompressor } from "./copilot-images.js";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { buildCopilotModelCatalog, validateCodexCatalog } from "./model-catalog.js";
+
+const API_PREFIX = "/openai/v1";
 
 function normalizeUpstreamHeaders(incomingHeaders, token) {
   const headers = { ...incomingHeaders };
@@ -27,11 +31,45 @@ function normalizeUpstreamHeaders(incomingHeaders, token) {
   return headers;
 }
 
-function getUpstreamUrl(requestUrl, config) {
-  const path = config.upstreamProvider === "github-copilot"
-    ? requestUrl.replace(/^\/openai(?=\/v1\/)/, "")
-    : requestUrl;
-  return new URL(path, `${config.upstreamBaseUrl}/`);
+function decodeForInspection(body, contentEncoding) {
+  const encoding = String(contentEncoding ?? "").trim().toLowerCase();
+  switch (encoding) {
+    case "":
+    case "identity":
+      return body;
+    case "gzip":
+    case "x-gzip":
+      return zlib.gunzipSync(body);
+    case "deflate":
+      return zlib.inflateSync(body);
+    case "br":
+      return zlib.brotliDecompressSync(body);
+    case "zstd":
+      return typeof zlib.zstdDecompressSync === "function" ? zlib.zstdDecompressSync(body) : null;
+    default:
+      return null;
+  }
+}
+
+// Best effort: returns null when the body is not inspectable JSON, so the request uses the default upstream.
+export function extractModel(body, contentEncoding) {
+  try {
+    const decoded = decodeForInspection(body, contentEncoding);
+    if (!decoded) {
+      return null;
+    }
+    const parsed = JSON.parse(decoded.toString("utf8"));
+    return typeof parsed?.model === "string" ? parsed.model : null;
+  } catch {
+    return null;
+  }
+}
+
+function getUpstreamUrl(requestUrl, config, override) {
+  if (config.upstreamProvider === "github-copilot") {
+    return new URL(requestUrl.slice("/openai".length), config.upstreamBaseUrl);
+  }
+  return new URL(`${override ?? config.upstreamBaseUrl}${requestUrl.slice(API_PREFIX.length)}`);
 }
 
 async function checkCopilotProxyReady(config, requestImpl, logger) {
@@ -178,7 +216,7 @@ async function prepareRequestBody(req, config, telemetry, compressImages) {
   return { body, payload, claude, gemini };
 }
 
-export function createProxyServer({ config, tokenManager, copilotClient, logger = console, requestImpl = undiciRequest }) {
+export function createProxyServer({ config, tokenManager, copilotClient, routeTable, logger = console, requestImpl = undiciRequest }) {
   if (config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct" && !copilotClient) {
     throw new Error("Native Copilot configuration requires a native Copilot client");
   }
@@ -254,7 +292,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         return;
       }
 
-      if (!req.url.startsWith("/openai/v1/")) {
+      if (!req.url.startsWith(`${API_PREFIX}/`)) {
         writeJson(res, 404, { error: "not_found", message: "Route not found" });
         return;
       }
@@ -268,8 +306,18 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
       if (copilotClient && req.method !== (req.url.split("?")[0] === "/openai/v1/models" ? "GET" : "POST")) {
         throw new RequestBodyError(405, "Method not supported for this native Copilot endpoint");
       }
-      const upstreamUrl = getUpstreamUrl(req.url, config);
-      const { body, payload, claude, gemini } = await prepareRequestBody(req, config, telemetry, compressImages);
+      let { body, payload, claude, gemini } = await prepareRequestBody(req, config, telemetry, compressImages);
+      const routes = config.upstreamProvider === "github-copilot" ? null : routeTable?.current();
+      let model;
+      if (routes?.size && body && /json/i.test(req.headers["content-type"] ?? "")) {
+        // Reuse an adapted Sticky High payload; otherwise inspect the original
+        // bytes for routing without changing their encoding on the wire.
+        if (!Buffer.isBuffer(body)) body = await buffer(body);
+        model = payload ? payload.model : extractModel(body, req.headers["content-encoding"]);
+      }
+      const override = typeof model === "string" ? routes.get(model.toLowerCase()) : undefined;
+      const upstreamUrl = getUpstreamUrl(req.url, config, override);
+      if (routes) telemetry.route(upstreamUrl.host, model);
       telemetry.stage("authentication");
       const token = tokenManager
         ? await tokenManager.getAccessToken()
@@ -346,7 +394,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         telemetry?.finish("transport_error", error);
 
         if (!res.writableEnded && !res.destroyed) {
-          res.end();
+          res.destroy(error instanceof Error ? error : new Error(errorMessage));
         }
         return;
       }
@@ -369,6 +417,11 @@ export function createProxyServer({ config, tokenManager, copilotClient, logger 
         return;
       }
 
+      // An upstream body can fail before its first chunk. Local JSON errors
+      // must not inherit its framing, compression or other response headers.
+      for (const name of res.getHeaderNames()) {
+        if (name !== "x-codexproxy-request-id") res.removeHeader(name);
+      }
       telemetry?.localStatus(502);
       telemetry?.finish("transport_error", error);
       writeJson(res, 502, {

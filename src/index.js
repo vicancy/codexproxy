@@ -2,6 +2,7 @@ import { DefaultAzureCredential } from "@azure/identity";
 import { loadConfig } from "./config.js";
 import { TokenManager } from "./auth.js";
 import { createProxyServer } from "./proxy.js";
+import { ModelRouteTable } from "./routes.js";
 import { CopilotTokenManager } from "./copilot-auth.js";
 import { createCopilotClient } from "./copilot.js";
 
@@ -28,7 +29,10 @@ const tokenManager = config.upstreamProvider === "azure"
 const copilotClient = config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct"
   ? createCopilotClient({ config, tokenManager: new CopilotTokenManager({ tokenFile: config.copilotTokenFile, logger }) })
   : null;
-const server = createProxyServer({ config, tokenManager, copilotClient, logger });
+const routeTable = config.upstreamProvider === "azure"
+  ? new ModelRouteTable({ filePath: config.modelRoutesFile, logger }).init()
+  : null;
+const server = createProxyServer({ config, tokenManager, copilotClient, routeTable, logger });
 
 server.listen(config.listenPort, config.listenHost, () => {
   logger.info(
@@ -38,7 +42,10 @@ server.listen(config.listenPort, config.listenHost, () => {
       upstreamProvider: config.upstreamProvider,
       upstreamBaseUrl: copilotClient?.baseUrl ?? config.upstreamBaseUrl,
       ...(config.upstreamProvider === "github-copilot" ? { transport: config.copilotTransport } : {}),
-      ...(config.upstreamProvider === "azure" ? { scope: config.scope } : {}),
+      ...(routeTable ? { scope: config.scope, modelRoutesFile: config.modelRoutesFile,
+        modelRoutes: Object.fromEntries(routeTable.current()) } : {}),
+      upstreamHeadersTimeoutMs: config.upstreamHeadersTimeoutMs,
+      upstreamBodyTimeoutMs: config.upstreamBodyTimeoutMs,
       stickyHighModels: config.stickyHighModels
     },
     "Codex proxy listening"

@@ -263,6 +263,10 @@ export function createTelemetry(req, logger, { limit = OBSERVATION_LIMIT, provid
   }
   return { requestPayload, requestBody, forwardedPayload, observeRequest, headers, chunk, finish, prepared,
     requestId: common.request_id,
+    route(host, model) {
+      common.upstream = host;
+      if (model) request.model = identifier(model);
+    },
     localStatus(value) { clientStatus = value; },
     stage(value) { stage = value; },
     event(name, extra) { emit(name, "info", extra); } };

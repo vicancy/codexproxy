@@ -100,6 +100,14 @@ if grep -q '^COPILOT_PROXY_API_KEY=.' "${ENV_DEST}"; then
   chmod 0600 "${ENV_DEST}"
 fi
 
+ROUTES_DEST="/etc/codexproxy/model-routes.json"
+if [[ ! -f "${ROUTES_DEST}" ]]; then
+  install -d -m 0755 "$(dirname -- "${ROUTES_DEST}")"
+  printf '{\n  "routes": []\n}\n' > "${ROUTES_DEST}"
+  chmod 0644 "${ROUTES_DEST}"
+  echo "Created ${ROUTES_DEST} (no model overrides; see deploy/model-routes.example.json)"
+fi
+
 systemctl daemon-reload
 systemctl enable codexproxy.service
 systemctl restart codexproxy.service

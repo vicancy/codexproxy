@@ -1,0 +1,8 @@
+{
+  "routes": [
+    {
+      "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+      "baseUrl": "https://financev2.services.ai.azure.com"
+    }
+  ]
+}
