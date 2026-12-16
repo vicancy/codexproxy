@@ -107,7 +107,8 @@ async function prepareRequestBody(req, config, telemetry, compressImages) {
     throw tooLarge();
   }
 
-  const parser = native && pathname === "/openai/v1/responses" ? createResponsesParser() : null;
+  const parser = native && pathname === "/openai/v1/responses"
+    ? createResponsesParser({ pruneImages: config.copilotOmitPreviousTurnImages }) : null;
   const hash = createHash("sha256");
   let chunks = [];
   let length = 0;
@@ -157,9 +158,11 @@ async function prepareRequestBody(req, config, telemetry, compressImages) {
   }
   let claude, gemini;
   if (parser) {
-    const images = omitPreviousTurnImages(payload, turnStart);
-    payload = images.payload;
-    changes.push(...images.changes);
+    if (turnStart > 0) {
+      const images = omitPreviousTurnImages(payload, turnStart);
+      payload = images.payload;
+      changes.push(...images.changes);
+    }
     await compressImages(payload, changes);
     const adapted = isClaudeModel(payload.model) ? adaptClaudeRequest(payload)
       : isGeminiModel(payload.model) ? adaptGeminiRequest(payload) : adaptCopilotResponses(payload);

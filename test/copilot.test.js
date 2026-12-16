@@ -365,7 +365,7 @@ test("images are retained when there is no user boundary or only one user turn",
   }
 });
 
-test("streaming releases old data before EOF and preserves same-turn steering and screenshots", () => {
+test("opt-in pruning releases old data before EOF and preserves same-turn steering and screenshots", () => {
   const image = { type: "input_image", image_url: "data:image/png;base64,YQ==" };
   const id = turn_id => ({ internal_chat_message_metadata_passthrough: { turn_id } });
   const input = [
@@ -376,7 +376,7 @@ test("streaming releases old data before EOF and preserves same-turn steering an
     { role: "user", content: '\ufeff继续 🖼️ "],\\"', ...id("current") },
     { role: "user", content: "<environment_context>state</environment_context>" }
   ];
-  const parser = createResponsesParser();
+  const parser = createResponsesParser({ pruneImages: true });
   const prefix = '{"tags":[1,2],"in\\u0070ut":' + JSON.stringify(input).slice(0, -1);
   let changed = false;
   for (const byte of Buffer.from(prefix)) changed = parser.write(Buffer.from([byte]));
@@ -411,7 +411,7 @@ test("streamed input arrays keep JSON semantics, including empty arrays and malf
   }
 });
 
-test("native forwarding compresses all retained PNGs once and only when smaller", async t => {
+test("native forwarding preserves compressed user and tool images across turns by default", async t => {
   const captured = [], records = [];
   const proxy = createProxyServer({
     config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
@@ -430,16 +430,18 @@ test("native forwarding compresses all retained PNGs once and only when smaller"
       background: { r: color, g: 100, b: 200, alpha } } }).png({ compressionLevel: 0 }).toBuffer();
     return image("data:image/png;base64," + data.toString("base64"));
   };
-  const unchanged = [await png(40, 0.5), await png(50, 1, 1, 1), image("data:image/png;base64,iVBORw0KGgo="),
+  const transparent = await png(40, 0.5);
+  const unchanged = [await png(40, 0.5, 1, 1), await png(50, 1, 1, 1), image("data:image/png;base64,iVBORw0KGgo="),
     image("https://example.com/screenshot.png"), image("data:image/jpeg;base64,YQ==")];
   const input = [
     { role: "user", content: [await png(0)] }, { role: "assistant", content: "OK" },
     { role: "user", content: [await png(10)] },
     { type: "function_call_output", output: [await png(20), ...unchanged] },
-    { type: "custom_tool_call_output", output: [{ type: "input_text", text: "new" }, await png(30)] }
+    { type: "custom_tool_call_output", output: [{ type: "input_text", text: "new" }, await png(30), transparent] }
   ];
-  const body = JSON.stringify({ model: "gpt-6.3-astra", input });
   for (let i = 0; i < 2; i++) {
+    if (i) input.push({ role: "assistant", content: "Done" }, { role: "user", content: "Compare the images" });
+    const body = JSON.stringify({ model: "gpt-6.3-astra", input });
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
     await response.text();
     assert.equal(response.status, 200);
@@ -447,33 +449,48 @@ test("native forwarding compresses all retained PNGs once and only when smaller"
     assert.ok(forwarded.length < Buffer.byteLength(body));
     assert.equal(Number(captured[i].headers["content-length"]), forwarded.length);
     const items = JSON.parse(forwarded).input;
-    assert.equal(items[0].content[0].type, "input_text");
+    assert.equal(items[0].content[0].type, "input_image");
     assert.deepEqual(items[3].output.slice(1), unchanged);
     assert.deepEqual(items[4].output[0], input[4].output[0]);
-    for (const part of [items[2].content[0], items[3].output[0], items[4].output[1]]) {
+    for (const part of [items[0].content[0], items[2].content[0], items[3].output[0], items[4].output[1]]) {
       assert.equal(part.detail, "original");
       assert.match(part.image_url, /^data:image\/jpeg;base64,/);
       const { format, width, height } = await sharp(Buffer.from(part.image_url.split(",")[1], "base64")).metadata();
       assert.deepEqual([format, width, height], ["jpeg", 96, 48]);
     }
+    const webp = items[4].output[2];
+    assert.equal(webp.detail, "original");
+    assert.match(webp.image_url, /^data:image\/webp;base64,/);
+    const decoded = sharp(Buffer.from(webp.image_url.split(",")[1], "base64"));
+    const { format, width, height } = await decoded.metadata();
+    assert.deepEqual([format, width, height], ["webp", 96, 48]);
+    const original = sharp(Buffer.from(transparent.image_url.split(",")[1], "base64"));
+    assert.deepEqual(await decoded.extractChannel("alpha").raw().toBuffer(),
+      await original.extractChannel("alpha").raw().toBuffer());
     const prepared = records.findLast(r => r.event === "request.prepared");
     const change = prepared.changes.find(c => c.action === "compress_png_to_jpeg");
-    assert.equal(change.count, 3);
+    assert.equal(change.count, 4);
     assert.ok(change.saved_bytes > 0);
+    const webpChange = prepared.changes.find(c => c.action === "compress_png_to_webp");
+    assert.equal(webpChange.count, 1);
+    assert.equal(webpChange.saved_bytes, transparent.image_url.length - webp.image_url.length);
+    assert.equal(webpChange.cache_hits, i);
     assert.equal(prepared.request.body_bytes, Buffer.byteLength(body));
     assert.equal(prepared.request.forwarded_body_bytes, forwarded.length);
     if (i) {
-      assert.ok(change.cache_hits >= 3);
-      assert.deepEqual(forwarded, captured[0].body);
+      assert.equal(change.cache_hits, 4);
+      const previous = JSON.parse(captured[0].body).input;
+      assert.deepEqual(items, [...previous, ...input.slice(previous.length)]);
     }
   }
   assert.doesNotMatch(JSON.stringify(records), /data:image/);
 });
 
-test("native requests larger than 32 MiB reach the upstream with original and forwarded telemetry", async t => {
+test("opt-in pruning handles requests larger than 32 MiB with original and forwarded telemetry", async t => {
   const records = [], captured = [];
   const proxy = createProxyServer({
-    config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
+    config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct",
+      COPILOT_OMIT_PREVIOUS_TURN_IMAGES: "true" }),
     logger: { info: record => records.push(record), error: record => records.push(record) },
     copilotClient: { async request(path, options) {
       captured.push(options);
@@ -524,7 +541,7 @@ test("native requests larger than 32 MiB reach the upstream with original and fo
 });
 
 for (const [model, chunked] of [["gpt-6-astra", false], ["claude-opus-5.5", true]]) {
-  test(`native ${model} prunes old images and forwards current inputs larger than 5 MB`, async t => {
+  test(`native ${model} keeps old and current images larger than 5 MB by default`, async t => {
     const captured = [], records = [];
     const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
       logger: { info: r => records.push(r), error: r => records.push(r) },
@@ -561,21 +578,20 @@ for (const [model, chunked] of [["gpt-6-astra", false], ["claude-opus-5.5", true
     }
     assert.equal(status, 200);
     assert.equal(captured.length, 1);
-    assert.ok(captured[0].bytes < 5_000_000);
+    assert.ok(captured[0].bytes > 5_000_000);
     const forwarded = captured[0].payload;
     if (model.startsWith("claude-")) {
       assert.equal(captured[0].path, "/v1/messages");
-      assert.equal(forwarded.messages[0].content[0].type, "text");
+      assert.equal(forwarded.messages[0].content[0].source.data, largeImage.image_url.split(",")[1]);
       assert.equal(forwarded.messages[2].content[0].source.data, "YQ==");
       assert.equal(forwarded.messages.at(-1).content[0].content[0].source.data, "YQ==");
     } else {
-      assert.equal(forwarded.input[0].content[0].type, "input_text");
-      assert.deepEqual(forwarded.input.slice(1), payload.input.slice(1));
+      assert.deepEqual(forwarded.input, payload.input);
     }
     const prepared = records.find(r => r.event === "request.prepared");
     assert.ok(prepared.request.body_bytes > 5_000_000);
     assert.equal(prepared.request.forwarded_body_bytes, captured[0].bytes);
-    assert.ok(prepared.changes.some(c => c.action === "omit_previous_turn_images" && c.count === 1));
+    assert.ok(!prepared.changes.some(c => c.action === "omit_previous_turn_images"));
     // The upstream decides its own payload limit; current images are not removed.
     payload.input[2].content = [largeImage];
     const oversized = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });

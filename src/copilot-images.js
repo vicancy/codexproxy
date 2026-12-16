@@ -4,29 +4,35 @@ import { imageField } from "./copilot.js";
 
 const pngPrefix = "data:image/png;base64,";
 const jpegPrefix = "data:image/jpeg;base64,";
+const webpPrefix = "data:image/webp;base64,";
 const cacheLimit = 32 * 1024 * 1024;
 
-async function smallerJpeg(url) {
+async function compressPng(url) {
   const png = Buffer.from(url.slice(pngPrefix.length), "base64");
   // PNG decoders may silently return only the first frame of an APNG.
   if (png.includes("acTL")) return null;
   const image = sharp(png, { limitInputPixels: 16 * 1024 * 1024 });
   const metadata = await image.metadata();
-  if (metadata.hasAlpha && !(await image.stats()).isOpaque) return null;
-  const jpeg = await image.autoOrient().jpeg({ quality: 90 }).toBuffer();
-  if (jpegPrefix.length + 4 * Math.ceil(jpeg.length / 3) >= url.length) return null;
-  return jpegPrefix + jpeg.toString("base64");
+  // Choose solely from the source pixels, not the size or age of the history.
+  const transparent = metadata.hasAlpha && !(await image.stats()).isOpaque;
+  const prefix = transparent ? webpPrefix : jpegPrefix;
+  image.autoOrient();
+  const data = transparent
+    ? await image.webp({ quality: 85, alphaQuality: 100, effort: 3 }).toBuffer()
+    : await image.jpeg({ quality: 90 }).toBuffer();
+  if (prefix.length + 4 * Math.ceil(data.length / 3) >= url.length) return null;
+  return prefix + data.toString("base64");
 }
 
 export function createImageCompressor() {
   // Cache only digests and smaller results, never the source PNGs. Bound the
-  // entry count too, since a null result (keep original) costs no JPEG bytes.
+  // entry count too, since a null result (keep original) costs no image bytes.
   const cache = new Map();
   let bytes = 0;
-  function remember(key, jpeg) {
-    if (cache.has(key) || jpeg?.length > cacheLimit) return;
-    cache.set(key, jpeg);
-    bytes += jpeg?.length ?? 0;
+  function remember(key, encoded) {
+    if (cache.has(key) || encoded?.length > cacheLimit) return;
+    cache.set(key, encoded);
+    bytes += encoded?.length ?? 0;
     while (bytes > cacheLimit || cache.size > 512) {
       const oldest = cache.keys().next().value;
       bytes -= cache.get(oldest)?.length ?? 0;
@@ -50,34 +56,39 @@ export function createImageCompressor() {
     if (!parts.length) return;
 
     const started = performance.now();
-    let count = 0, saved = 0, hits = 0;
+    const jpeg = { action: "compress_png_to_jpeg", count: 0, saved_bytes: 0, cache_hits: 0 };
+    const webp = { action: "compress_png_to_webp", count: 0, saved_bytes: 0, cache_hits: 0 };
     async function worker() {
       while (parts.length) {
         const part = parts.pop();
         const url = part.image_url;
         const key = createHash("sha256").update(url).digest("hex");
-        let jpeg = cache.get(key);
-        if (jpeg !== undefined) {
-          hits++;
+        let encoded = cache.get(key);
+        const hit = encoded !== undefined;
+        if (hit) {
           cache.delete(key);
-          cache.set(key, jpeg);
+          cache.set(key, encoded);
         } else {
           try {
-            jpeg = await smallerJpeg(url);
+            encoded = await compressPng(url);
           } catch {
             // Invalid, oversized or unsupported PNG: forward the original.
             continue;
           }
-          remember(key, jpeg);
+          remember(key, encoded);
         }
-        if (!jpeg) continue;
-        part.image_url = jpeg;
-        saved += url.length - jpeg.length;
-        count++;
+        if (!encoded) continue;
+        part.image_url = encoded;
+        const stats = encoded.startsWith(webpPrefix) ? webp : jpeg;
+        stats.saved_bytes += url.length - encoded.length;
+        stats.count++;
+        if (hit) stats.cache_hits++;
       }
     }
     await Promise.all(Array.from({ length: Math.min(4, parts.length) }, worker));
-    if (count) changes.push({ action: "compress_png_to_jpeg", path: "input", count,
-      saved_bytes: saved, cache_hits: hits, duration_ms: Math.round(performance.now() - started) });
+    const duration_ms = Math.round(performance.now() - started);
+    for (const stats of [jpeg, webp]) {
+      if (stats.count) changes.push({ ...stats, path: "input", duration_ms });
+    }
   };
 }

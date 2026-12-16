@@ -46,9 +46,11 @@ class InputTurns {
   }
 }
 
-export function createResponsesParser() {
+export function createResponsesParser({ pruneImages = false } = {}) {
   let turns, cursor = 0, droppedImages = false;
   const reader = createInputReader((input, index) => {
+    // Keep the prompt prefix stable across user turns unless pruning is enabled.
+    if (!pruneImages) return;
     if (index === 0) {
       turns = new InputTurns();
       cursor = 0;

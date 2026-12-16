@@ -64,6 +64,7 @@ export function loadConfig(env = process.env) {
     copilotTransport,
     copilotAccountType,
     copilotTokenFile: env.COPILOT_TOKEN_FILE || undefined,
+    copilotOmitPreviousTurnImages: env.COPILOT_OMIT_PREVIOUS_TURN_IMAGES?.trim().toLowerCase() === "true",
     codexModelCatalogFile: env.CODEX_MODEL_CATALOG_FILE || undefined,
     listenHost,
     listenPort,

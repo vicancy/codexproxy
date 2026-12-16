@@ -194,7 +194,7 @@ test("Gemini token limits and content filters stay incomplete, missing usage sta
   assert.ok(!truncated.some(e => ["response.output_item.done", "response.function_call_arguments.done", "response.custom_tool_call_input.done"].includes(e.type)));
 });
 
-test("HTTP proxy routes Gemini, strips old images, records usage, and preserves upstream errors", async t => {
+test("HTTP proxy routes Gemini, keeps old images by default, records usage, and preserves upstream errors", async t => {
   const records = [], captured = [];
   let status = 200, streaming = true;
   const proxy = createProxyServer({ config: loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct" }),
@@ -222,7 +222,7 @@ test("HTTP proxy routes Gemini, strips old images, records usage, and preserves 
     if (stream) assert.match(data, /response.completed/); else assert.equal(JSON.parse(data).status, "completed");
     const sent = captured.at(-1);
     assert.equal(sent.path, "/chat/completions"); assert.equal(sent.vision, true);
-    assert.equal(sent.payload.messages[0].content[0].type, "text");
+    assert.equal(sent.payload.messages[0].content[0].image_url.url, image.image_url);
     const completed = records.findLast(r => r.event === "request.completed");
     assert.equal(completed.outcome, "completed"); assert.equal(completed.request.reasoning_effort, "high");
     assert.equal(completed.response.usage.input_tokens, 100); assert.equal(completed.response.usage.reasoning_output_tokens, 10);
