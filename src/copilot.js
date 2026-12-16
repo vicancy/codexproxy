@@ -177,7 +177,7 @@ export function createCopilotClient({ config, tokenManager, requestImpl = undici
         endpoint: pathname.replace(/^\/openai\/v1/, ""), auth_retry: attempt > 1 });
       const upstream = await requestImpl(url, {
         method: options.method, body: options.body, headers,
-        headersTimeout: config.upstreamHeadersTimeoutMs,
+        headersTimeout: options.headersTimeout ?? config.upstreamHeadersTimeoutMs,
         bodyTimeout: config.upstreamBodyTimeoutMs, signal: options.signal
       });
       telemetry?.event("upstream.response", { attempt, status_code: upstream.statusCode,

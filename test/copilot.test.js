@@ -277,6 +277,101 @@ test("native readiness failures and unsupported paths are explicit", async t => 
   assert.equal(method.status, 405);
 });
 
+async function imageProxy(t, env, requestImpl, logger = quiet) {
+  const config = loadConfig({ UPSTREAM_PROVIDER: "github-copilot", COPILOT_TRANSPORT: "direct", ...env });
+  const copilotClient = createCopilotClient({ config, requestImpl,
+    tokenManager: { async getAccessToken() { return "PRIVATE_COPILOT"; } } });
+  const proxy = createProxyServer({ config, copilotClient, logger });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  return `http://127.0.0.1:${proxy.address().port}/openai/v1/images`;
+}
+
+test("Codex image generation maps the fixed alias and returns the original image and usage", async t => {
+  const records = [], calls = [];
+  const result = JSON.stringify({ created: 123, data: [{ b64_json: "PRIVATE_PNG" }],
+    background: "transparent", usage: { input_tokens: 10, output_tokens: 50, total_tokens: 60 } });
+  const base = await imageProxy(t, { STICKY_HIGH_MODELS: "gpt-image-2" }, async (url, options) => {
+    calls.push({ url, options });
+    return { statusCode: 200, headers: { "content-type": "application/json" }, body: [result] };
+  }, { info: r => records.push(r), error: r => records.push(r) });
+  const payload = { model: "gpt-image-2", prompt: "PRIVATE_PROMPT 画一只猫", background: "transparent", quality: "auto", size: "auto" };
+  const response = await fetch(`${base}/generations`, { method: "POST", body: JSON.stringify(payload),
+    headers: { "content-type": "application/json", authorization: "Bearer PRIVATE_CLIENT",
+      "x-openai-actor-authorization": "PRIVATE_CLIENT", cookie: "PRIVATE_CLIENT" } });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), result);
+  assert.equal(calls.length, 1);
+  const { url, options } = calls[0];
+  assert.equal(url.href, "https://api.githubcopilot.com/v1/images/generations");
+  assert.equal(options.method, "POST");
+  assert.equal(options.headers.accept, "application/json");
+  assert.equal(options.headers.authorization, "Bearer PRIVATE_COPILOT");
+  assert.doesNotMatch(JSON.stringify(options.headers), /PRIVATE_CLIENT/);
+  assert.equal(options.headersTimeout, 300_000);
+  assert.deepEqual(JSON.parse(options.body), { ...payload, model: "gpt-image-2.5-flare" });
+  const completed = records.find(r => r.event === "request.completed");
+  assert.equal(completed.request.model, "gpt-image-2");
+  assert.equal(completed.response.usage.total_tokens, 60);
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
+});
+
+test("Copilot image responses report max as high to Codex without changing image data or rendering options", async t => {
+  const image = { created: 123, quality: "max", usage: { total_tokens: 60 },
+    data: [{ b64_json: "iVBORw0KGgo=", revised_prompt: "听荷", image_metadata: { quality: "max" } }] };
+  const raw = Buffer.from(JSON.stringify(image));
+  const base = await imageProxy(t, {}, async (url, options) => {
+    assert.equal(JSON.parse(options.body).quality, "auto");
+    return { statusCode: 200, headers: { "content-type": "application/json; charset=utf-8",
+      "content-length": String(raw.length), etag: '"old"', "x-request-id": "keep" },
+      body: [raw.subarray(0, raw.indexOf("max") + 1), raw.subarray(raw.indexOf("max") + 1)] };
+  });
+  for (const [route, extra] of [["generations", {}], ["edits", { images: [{ file_id: "img" }] }]]) {
+    const response = await fetch(`${base}/${route}`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-image-2", prompt: "portrait", quality: "auto", ...extra }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ...image, quality: "high" });
+    assert.equal(response.headers.get("etag"), null);
+    assert.equal(response.headers.get("x-request-id"), "keep");
+  }
+});
+
+test("image edits preserve ordered sources, masks and explicit model choices; upstream errors are not replayed or converted", async t => {
+  const calls = [], records = [];
+  const error = JSON.stringify({ error: { code: "image_too_large", message: "PRIVATE_ERROR" } });
+  const base = await imageProxy(t, { COPILOT_ACCOUNT_TYPE: "enterprise", COPILOT_IMAGE_MODEL: "gpt-image-2.5-sunburst",
+    UPSTREAM_HEADERS_TIMEOUT_MS: "12345" }, async (url, options) => {
+    calls.push({ url, options });
+    return { statusCode: 413, headers: { "content-type": "application/json" }, body: [error] };
+  }, { info: r => records.push(r), error: r => records.push(r) });
+  const edit = { prompt: "PRIVATE_PROMPT", images: [{ image_url: "data:image/png;base64,PRIVATE_IMAGE" }, { file_id: "PRIVATE_ID" }],
+    mask: { image_url: "data:image/png;base64,PRIVATE_MASK" }, quality: "high", size: "auto" };
+  for (const model of ["gpt-image-2", "gpt-image-2.5-flare"]) {
+    const response = await fetch(`${base}/edits`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, ...edit }) });
+    assert.equal(response.status, 413);
+    assert.equal(await response.text(), error);
+  }
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url.href, "https://api.enterprise.githubcopilot.com/v1/images/edits");
+  assert.equal(calls[0].options.headersTimeout, 12345);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { model: "gpt-image-2.5-sunburst", ...edit });
+  assert.deepEqual(JSON.parse(calls[1].options.body), { model: "gpt-image-2.5-flare", ...edit });
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
+});
+
+test("native Images routes accept only non-streaming JSON POSTs and honor the configured byte limit", async t => {
+  const base = await imageProxy(t, { STICKY_HIGH_MAX_BODY_BYTES: "64" }, async () => assert.fail("unexpected upstream"));
+  assert.equal((await fetch(`${base}/generations`)).status, 405);
+  assert.equal((await fetch(`${base}/variations`, { method: "POST" })).status, 501);
+  for (const [body, type, status] of [['{"stream":true}', "application/json", 400], ["{", "application/json", 400],
+    ["{}", "multipart/form-data", 415], ["x".repeat(65), "application/json", 413]]) {
+    const response = await fetch(`${base}/edits`, { method: "POST", headers: { "content-type": type }, body });
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).error, "invalid_request");
+  }
+});
+
 test("an explicit incoming byte limit does not cap the adapted request", async t => {
   const body = '{ "model": "gpt-6-astra", "input": "你好" }\n';
   for (const sticky of [false, true]) {

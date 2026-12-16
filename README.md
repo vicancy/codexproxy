@@ -191,6 +191,16 @@ supports_websockets = true
 
 目录只显示账户已启用、支持流式工具调用且代理能处理的模型：Responses 模型，以及直连模式下支持 adaptive thinking 的 Claude Messages 模型和支持 Chat Completions 的 Gemini 模型。仅支持 Interactions 的模型尚不显示。思考等级以 Copilot 返回值为准。更新 Codex 后可重新导出格式模板。支持范围见 [Claude 使用说明](docs/claude.md) 和 [Gemini 使用说明](docs/gemini.md)。
 
+## Copilot 原生生图和编辑
+
+Copilot 直连支持 Codex 图片扩展的 `POST /openai/v1/images/generations` 和 `POST /openai/v1/images/edits`（非流式 JSON）。编辑使用 `images: [{ "image_url": "data:image/png;base64,..." }]`，不对源图或蒙版做聊天历史裁剪或 JPEG 压缩。返回的 `data[].b64_json` 由 Codex 展示和保存。
+
+Codex 固定发送的 `gpt-image-2` 默认映射到 `gpt-image-2.5-flare`，可在代理环境中设置 `COPILOT_IMAGE_MODEL` 后重启覆盖。显式指定的其他模型原样转发。请从 `/openai/v1/models` 确认账户的图片模型和对应接口；图片模型不出现在聊天模型列表中。图片请求默认等候响应头 300 秒；显式设置的 `UPSTREAM_HEADERS_TIMEOUT_MS` 优先。调用受 Copilot 权限、配额与计费规则约束。
+
+**启用原生工具（Codex 0.177.4）：** 以有生图权限的 ChatGPT 账户登录 Codex，选择支持图片输入的模型，在当前 `[model_providers.<名称>]` 表中将 `requires_openai_auth` 改为 `true`，保持 `features.image_generation` 开启（默认），然后重新打开 Codex 并新建会话。仅设置模型目录中的图片输入能力不能启用 `image_gen.imagegen`。
+
+**授权范围：** 未单独配置 Provider 凭据时，开启上述选项会让 Codex 向 `base_url` 和 `model_catalog_url` 发送 ChatGPT 认证信息。仅对受信任的本机直连代理启用。直连模式独立构造 Copilot 请求，不转发客户端认证头。如果本地网关有独立密钥，可用 Provider 的 `env_key` 指向保存该密钥的环境变量，分离登录和网关认证。不要把 ChatGPT 凭据填入代理配置。
+
 ## Usage Dashboard
 
 默认地址：**[http://localhost:17779](http://localhost:17779)**。在 Windows 浏览器中打开；需要启用 WSL localhost 转发。

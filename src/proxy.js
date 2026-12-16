@@ -18,6 +18,31 @@ import { buildCopilotModelCatalog, validateCodexCatalog } from "./model-catalog.
 
 const API_PREFIX = "/openai/v1";
 
+// Unlike /responses, the Copilot Images API keeps the /v1 prefix.
+const copilotImageRoutes = new Map([
+  ["/openai/v1/images/generations", "/v1/images/generations"],
+  ["/openai/v1/images/edits", "/v1/images/edits"]
+]);
+
+async function adaptCopilotImageResponse(upstream, telemetry) {
+  if (upstream.statusCode !== 200 || !upstream.body ||
+      !/^application\/json\b/i.test(upstream.headers["content-type"] ?? "") ||
+      ![undefined, "identity"].includes(upstream.headers["content-encoding"])) return upstream;
+
+  // Copilot can report "max" for an auto request. Codex's ImageQuality enum
+  // stops at "high"; adapt only the response label, never the rendering request.
+  const raw = await buffer(upstream.body);
+  let image;
+  try { image = JSON.parse(raw); } catch { return { ...upstream, body: [raw] }; }
+  if (image?.quality !== "max") return { ...upstream, body: [raw] };
+
+  image.quality = "high";
+  const headers = { ...upstream.headers };
+  for (const key of ["content-length", "etag", "content-md5", "digest", "content-digest"]) delete headers[key];
+  telemetry.event("response.image_quality_mapped", { from: "max", to: "high" });
+  return { ...upstream, headers, body: [Buffer.from(JSON.stringify(image))] };
+}
+
 function normalizeUpstreamHeaders(incomingHeaders, token) {
   const headers = { ...incomingHeaders };
   delete headers.host;
@@ -143,13 +168,14 @@ async function prepareNativeResponses(payload, changes, config, compressImages, 
   return { payload: adapted.payload, claude, gemini };
 }
 
-async function prepareRequestBody(req, config, telemetry, compressImages) {
+async function prepareRequestBody(req, config, telemetry, compressImages, imageEndpoint) {
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
   const pathname = req.url.split("?")[0].replace(/\/$/, "");
   const native = config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct";
-  if ((!config.stickyHighModels?.length && !native) || req.method !== "POST" ||
-      !["/openai/v1/responses", "/openai/v1/chat/completions"].includes(pathname)) {
-    const inspect = req.method === "POST" && ["/openai/v1/responses", "/openai/v1/chat/completions"].includes(pathname)
+  const inference = req.method === "POST" && ["/openai/v1/responses", "/openai/v1/chat/completions"].includes(pathname);
+  const adapt = imageEndpoint || (inference && (native || config.stickyHighModels?.length));
+  if (!adapt) {
+    const inspect = inference
       && (req.headers["content-type"] ?? "application/json").includes("json")
       && (!req.headers["content-encoding"] || req.headers["content-encoding"] === "identity");
     return { body: hasBody ? telemetry.observeRequest(req, inspect) : undefined };
@@ -208,7 +234,15 @@ async function prepareRequestBody(req, config, telemetry, compressImages) {
   telemetry.requestPayload(payload, length);
   const changes = [];
   let claude, gemini;
-  if (parser) {
+  if (imageEndpoint) {
+    // Codex's image extension sends a fixed model alias and JSON image references.
+    // Leave explicit model selections, edit inputs, masks and rendering options intact.
+    if (payload.stream === true) throw new RequestBodyError(400, "Copilot Images does not support streaming");
+    if (payload.model === "gpt-image-2" && payload.model !== config.copilotImageModel) {
+      payload.model = config.copilotImageModel;
+      changes.push({ action: "map_image_model", path: "model", model: payload.model });
+    }
+  } else if (parser) {
     ({ payload, claude, gemini } = await prepareNativeResponses(payload, changes, config, compressImages, turnStart));
   } else if (config.stickyHighModels?.includes(payload.model)) {
     if (pathname === "/openai/v1/responses") {
@@ -309,13 +343,15 @@ export function createProxyServer({ config, tokenManager, copilotClient, routeTa
       telemetry = createTelemetry(req, logger, { provider: config.upstreamProvider ?? "azure",
         ...(config.upstreamProvider === "github-copilot" ? { transport: config.copilotTransport ?? "bridge" } : {}) });
       res.setHeader("x-codexproxy-request-id", telemetry.requestId);
-      if (copilotClient && !["/openai/v1/responses", "/openai/v1/models"].includes(req.url.split("?")[0])) {
-        throw new RequestBodyError(501, "Native Copilot supports /responses and /models only");
+      const pathname = req.url.split("?")[0];
+      const imageEndpoint = copilotClient && copilotImageRoutes.get(pathname);
+      if (copilotClient && !imageEndpoint && !["/openai/v1/responses", "/openai/v1/models"].includes(pathname)) {
+        throw new RequestBodyError(501, "Unsupported native Copilot endpoint");
       }
-      if (copilotClient && req.method !== (req.url.split("?")[0] === "/openai/v1/models" ? "GET" : "POST")) {
+      if (copilotClient && req.method !== (pathname === "/openai/v1/models" ? "GET" : "POST")) {
         throw new RequestBodyError(405, "Method not supported for this native Copilot endpoint");
       }
-      let { body, payload, claude, gemini } = await prepareRequestBody(req, config, telemetry, compressImages);
+      let { body, payload, claude, gemini } = await prepareRequestBody(req, config, telemetry, compressImages, imageEndpoint);
       const routes = config.upstreamProvider === "github-copilot" ? null : routeTable?.current();
       let model;
       if (routes?.size && body && /json/i.test(req.headers["content-type"] ?? "")) {
@@ -339,12 +375,15 @@ export function createProxyServer({ config, tokenManager, copilotClient, routeTa
         method: req.method,
         headers,
         body,
-        headersTimeout: config.upstreamHeadersTimeoutMs,
+        headersTimeout: imageEndpoint ? config.copilotImageHeadersTimeoutMs : config.upstreamHeadersTimeoutMs,
         bodyTimeout: config.upstreamBodyTimeoutMs,
         signal: abort.signal
       };
       let upstream;
-      if (copilotClient) {
+      if (imageEndpoint) {
+        upstream = await copilotClient.request(imageEndpoint, options, telemetry);
+        upstream = await adaptCopilotImageResponse(upstream, telemetry);
+      } else if (copilotClient) {
         upstream = await copilotClient.request(claude ? "/v1/messages" : gemini ? "/chat/completions" : req.url, { ...options,
           stream: payload?.stream === true,
           hasImages: claude ? payload.messages.some(item => item.content.some(part => part.type === "image" || part.type === "document" || part.type === "tool_result" && part.content.some(p => p.type === "image")))
@@ -362,7 +401,7 @@ export function createProxyServer({ config, tokenManager, copilotClient, routeTa
       telemetry.stage("response_stream");
       telemetry.headers(upstream.statusCode, upstream.headers);
       const contextLengthExceeded = copilotInference && upstream.statusCode === 413;
-      const normalizeMessages = req.url.split("?")[0] === "/openai/v1/responses"
+      const normalizeMessages = pathname === "/openai/v1/responses"
         && /^text\/event-stream\b/i.test(upstream.headers["content-type"] ?? "")
         && [undefined, "identity"].includes(upstream.headers["content-encoding"]);
       res.statusCode = upstream.statusCode;

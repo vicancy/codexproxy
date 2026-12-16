@@ -81,6 +81,9 @@ export function loadConfig(env = process.env) {
     copilotAccountType,
     copilotTokenFile: env.COPILOT_TOKEN_FILE || undefined,
     copilotOmitPreviousTurnImages: env.COPILOT_OMIT_PREVIOUS_TURN_IMAGES?.trim().toLowerCase() === "true",
+    copilotImageModel: env.COPILOT_IMAGE_MODEL?.trim() || "gpt-image-2.5-flare",
+    // Non-streaming image requests may not send headers until rendering completes.
+    copilotImageHeadersTimeoutMs: env.UPSTREAM_HEADERS_TIMEOUT_MS === undefined ? 300_000 : upstreamHeadersTimeoutMs,
     codexModelCatalogFile: env.CODEX_MODEL_CATALOG_FILE || undefined,
     listenHost,
     listenPort,
