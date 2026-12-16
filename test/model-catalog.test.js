@@ -70,6 +70,14 @@ test("Copilot drives catalog membership and capabilities while Codex templates p
   assert.deepEqual(await (await fetch(`${base}/openai/v1/models`)).json(), upstream);
 });
 
+test("Copilot advertises tool search only for the exact gpt-6.3-astra model", async t => {
+  const { path, base, upstream } = await setup(t);
+  await writeFile(path, JSON.stringify(template));
+  upstream.data.push(upstreamModel("gpt-6.3-astra"), upstreamModel("gpt-6.3-astra-preview"), upstreamModel("gpt-6-luna"));
+  const { models } = await (await fetch(`${base}/codex/models`)).json();
+  assert.deepEqual(models.filter(m => m.supports_search_tool).map(m => m.slug), ["gpt-6.3-astra"]);
+});
+
 test("catalog filters account policy, hidden models and unsupported protocols instead of hard-coding model IDs", async t => {
   const { path, base, upstream } = await setup(t);
   await writeFile(path, JSON.stringify(template));
@@ -89,6 +97,7 @@ test("catalog filters account policy, hidden models and unsupported protocols in
     upstreamModel("no-streaming", { capabilities: { type: "chat", supports: { tool_calls: true } } })];
   const { models } = await (await fetch(`${base}/codex/models`)).json();
   assert.deepEqual(models.map(m => m.slug), ["future-provider", "claude-future", "gemini-future"]);
+  assert.ok(models.every(m => m.supports_search_tool === false));
   assert.deepEqual(models[1].input_modalities, ["text", "image"]);
   assert.equal(models[1].default_reasoning_summary, "detailed");
   assert.deepEqual(models[2].supported_reasoning_levels.map(level => level.effort), ["low", "high", "xhigh"]);

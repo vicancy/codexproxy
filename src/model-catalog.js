@@ -53,7 +53,8 @@ export function buildCopilotModelCatalog(base, upstream, { native = true } = {})
       input_modalities: supports.vision === true ? ["text", "image"] : ["text"],
       supports_image_detail_original: false,
       additional_speed_tiers: [], service_tiers: [], default_service_tier: null,
-      use_responses_lite: false, supports_search_tool: false, experimental_supported_tools: [],
+      use_responses_lite: false, experimental_supported_tools: [],
+      supports_search_tool: model.id === "gpt-6.3-astra",
       support_verbosity: false, default_verbosity: null,
       ...(native && (claude || gemini) ? { default_reasoning_summary: "detailed", supports_reasoning_summaries: true } : {})
     };
