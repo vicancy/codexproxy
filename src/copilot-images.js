@@ -15,13 +15,16 @@ async function compressPng(url) {
   const metadata = await image.metadata();
   // Choose solely from the source pixels, not the size or age of the history.
   const transparent = metadata.hasAlpha && !(await image.stats()).isOpaque;
-  const prefix = transparent ? webpPrefix : jpegPrefix;
   image.autoOrient();
-  const data = transparent
-    ? await image.webp({ quality: 85, alphaQuality: 100, effort: 3 }).toBuffer()
-    : await image.jpeg({ quality: 90 }).toBuffer();
-  if (prefix.length + 4 * Math.ceil(data.length / 3) >= url.length) return null;
-  return prefix + data.toString("base64");
+  // Compare serialized sizes before allocating base64. A codec can reject a
+  // valid PNG (e.g. WebP has a smaller dimension limit than JPEG).
+  const jpeg = transparent ? null : await image.clone().jpeg({ quality: 90 }).toBuffer().catch(() => null);
+  const webp = await image.webp({ quality: 85, alphaQuality: 100, effort: 3 }).toBuffer().catch(() => null);
+  const size = (prefix, data) => data ? prefix.length + 4 * Math.ceil(data.length / 3) : Infinity;
+  const jpegSize = size(jpegPrefix, jpeg);
+  const webpSize = size(webpPrefix, webp);
+  if (Math.min(jpegSize, webpSize) >= url.length) return null;
+  return jpegSize <= webpSize ? jpegPrefix + jpeg.toString("base64") : webpPrefix + webp.toString("base64");
 }
 
 export function createImageCompressor() {

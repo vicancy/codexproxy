@@ -10,6 +10,7 @@ import sharp from "sharp";
 import { request } from "undici";
 import { CopilotTokenManager, loginCopilot, saveCopilotCredential, readCopilotCredential } from "../src/copilot-auth.js";
 import { adaptCopilotResponses, createCopilotClient, createResponsesParser, omitPreviousTurnImages } from "../src/copilot.js";
+import { createImageCompressor } from "../src/copilot-images.js";
 import { loadConfig } from "../src/config.js";
 import { createProxyServer } from "../src/proxy.js";
 import { inspectRequest } from "../src/request-diagnostics.js";
@@ -506,6 +507,29 @@ test("streamed input arrays keep JSON semantics, including empty arrays and malf
   }
 });
 
+test("opaque PNGs choose the smallest encoded URL and retain JPEG when WebP cannot encode", async () => {
+  const compress = createImageCompressor();
+  const width = 256;
+  const pixels = Buffer.alloc(width * width * 3);
+  for (let i = 0; i < width * width; i++) {
+    const x = i % width, y = Math.floor(i / width);
+    pixels.fill(128 + 120 * Math.sin((x * x + y * y) / 40), i * 3, i * 3 + 3);
+  }
+  const textured = await sharp(pixels, { raw: { width, height: width, channels: 3 } }).png().toBuffer();
+  // Too wide for WebP, but well within the input pixel limit.
+  const wide = await sharp({ create: { width: 16385, height: 1, channels: 3, background: "red" } })
+    .png({ compressionLevel: 0 }).toBuffer();
+  const url = (type, bytes) => "data:image/" + type + ";base64," + bytes.toString("base64");
+  const content = [textured, wide].map(png => ({ type: "input_image", image_url: url("png", png) }));
+  const changes = [];
+  await compress({ input: [{ role: "user", content }] }, changes);
+  const jpeg = url("jpeg", await sharp(textured).jpeg({ quality: 90 }).toBuffer());
+  const webp = url("webp", await sharp(textured).webp({ quality: 85, effort: 3 }).toBuffer());
+  assert.equal(content[0].image_url.length, Math.min(jpeg.length, webp.length, url("png", textured).length));
+  assert.equal(content[1].image_url, url("jpeg", await sharp(wide).jpeg({ quality: 90 }).toBuffer()));
+  assert.ok(changes.some(c => c.action === "compress_png_to_jpeg"));
+});
+
 test("native forwarding preserves compressed user and tool images across turns by default", async t => {
   const captured = [], records = [];
   const proxy = createProxyServer({
@@ -526,7 +550,7 @@ test("native forwarding preserves compressed user and tool images across turns b
     return image("data:image/png;base64," + data.toString("base64"));
   };
   const transparent = await png(40, 0.5);
-  const unchanged = [await png(40, 0.5, 1, 1), await png(50, 1, 1, 1), image("data:image/png;base64,iVBORw0KGgo="),
+  const unchanged = [await png(40, 0.5, 1, 1), image("data:image/png;base64,iVBORw0KGgo="),
     image("https://example.com/screenshot.png"), image("data:image/jpeg;base64,YQ==")];
   const input = [
     { role: "user", content: [await png(0)] }, { role: "assistant", content: "OK" },
@@ -549,9 +573,9 @@ test("native forwarding preserves compressed user and tool images across turns b
     assert.deepEqual(items[4].output[0], input[4].output[0]);
     for (const part of [items[0].content[0], items[2].content[0], items[3].output[0], items[4].output[1]]) {
       assert.equal(part.detail, "original");
-      assert.match(part.image_url, /^data:image\/jpeg;base64,/);
+      assert.match(part.image_url, /^data:image\/webp;base64,/);
       const { format, width, height } = await sharp(Buffer.from(part.image_url.split(",")[1], "base64")).metadata();
-      assert.deepEqual([format, width, height], ["jpeg", 96, 48]);
+      assert.deepEqual([format, width, height], ["webp", 96, 48]);
     }
     const webp = items[4].output[2];
     assert.equal(webp.detail, "original");
@@ -563,17 +587,13 @@ test("native forwarding preserves compressed user and tool images across turns b
     assert.deepEqual(await decoded.extractChannel("alpha").raw().toBuffer(),
       await original.extractChannel("alpha").raw().toBuffer());
     const prepared = records.findLast(r => r.event === "request.prepared");
-    const change = prepared.changes.find(c => c.action === "compress_png_to_jpeg");
-    assert.equal(change.count, 4);
-    assert.ok(change.saved_bytes > 0);
     const webpChange = prepared.changes.find(c => c.action === "compress_png_to_webp");
-    assert.equal(webpChange.count, 1);
-    assert.equal(webpChange.saved_bytes, transparent.image_url.length - webp.image_url.length);
-    assert.equal(webpChange.cache_hits, i);
+    assert.equal(webpChange.count, 5);
+    assert.equal(webpChange.saved_bytes, JSON.stringify(input).length - JSON.stringify(items).length);
+    assert.equal(webpChange.cache_hits, 5 * i);
     assert.equal(prepared.request.body_bytes, Buffer.byteLength(body));
     assert.equal(prepared.request.forwarded_body_bytes, forwarded.length);
     if (i) {
-      assert.equal(change.cache_hits, 4);
       const previous = JSON.parse(captured[0].body).input;
       assert.deepEqual(items, [...previous, ...input.slice(previous.length)]);
     }
