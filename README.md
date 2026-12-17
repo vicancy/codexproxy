@@ -155,7 +155,12 @@ supports_websockets = true
 
 同一条连接上，Codex 可用 `previous_response_id` 只发送新增输入。首条请求、连接重建或历史改变时仍可能发送完整上下文。代理在本地应答空预热，不保存历史，不自动重放已发往上游的推理请求。Claude、Gemini、Azure、Copilot bridge 和启用 `COPILOT_OMIT_PREVIOUS_TURN_IMAGES=true` 的配置继续使用 HTTP；不支持的升级返回 426，让 Codex 回退。图片生成和编辑接口不变。
 
-检查 `request.completed` 的 `transport: "websocket"`、`websocket.mode`（`full` 或 `delta`）和 `request.forwarded_body_bytes`。运行 `npm run copilot:verify:ws` 可通过独立的本地代理验证图片、工具续接和重连；使用合成图片，默认模型为 `gpt-6.3-astra`，可用 `COPILOT_VERIFY_MODEL` 指定支持 WebSocket 的 GPT 模型。该检查会消耗真实推理额度。
+检查 `request.completed` 的 `transport: "websocket"`、`websocket.mode`（`full` 或 `delta`）和 `request.forwarded_body_bytes`。用 `websocket.connection_id` 关联两端关闭后记录的 `websocket.closed`：
+
+- `trigger` 是代理最先观察到的关闭、错误、超时或本地拒绝事件，不一定是根因。`client` 和 `upstream` 各自记录关闭码和原因分类，不记录原始原因文本。
+- `duration_ms`、`requests_sent`、`active_request_id` 为首次触发时的连接时长、上游请求数和进行中的请求 ID；`last_send_ago_ms` / `last_receive_ago_ms` 表示距上次向上游发起发送 / 收到上游消息的毫秒数，尚未收发时对应值为 `null`。
+
+运行 `npm run copilot:verify:ws` 可通过独立的本地代理验证图片、工具续接和重连；使用合成图片，默认模型为 `gpt-6.3-astra`，可用 `COPILOT_VERIFY_MODEL` 指定支持 WebSocket 的 GPT 模型。该检查会消耗真实推理额度。
 
 ## 从 Copilot 获取模型列表
 

@@ -49,6 +49,13 @@ async function setup(t, env = {}, openWebSocket) {
   return { url, connect, peers, frames, records, done: () => records.filter(r => r.event === "request.completed") };
 }
 
+async function closedRecord(t, records, request) {
+  const matches = () => records.filter(r => r.event === "websocket.closed"
+    && r.websocket.connection_id === request.websocket.connection_id);
+  await t.waitFor(() => assert.equal(matches().length, 1), { timeout: 3000, interval: 10 });
+  return matches()[0];
+}
+
 test("local warmup, tool images and incremental usage share a Copilot socket but not request state", async t => {
   const { connect, peers, frames, records, done } = await setup(t);
   const client = await connect();
@@ -155,10 +162,38 @@ test("terminal errors pass through without replay and transport interruption nev
   assert.equal((await closed)[0], 1011);
   assert.equal(done()[1].outcome, "transport_error");
   assert.equal(frames.length, 2);
+  const record = await closedRecord(t, records, done()[1]);
+  assert.equal(record.trigger, "upstream_close");
+  assert.equal(record.upstream.code, 1006);
+  assert.equal(record.client.code, 1011);
+  assert.equal(record.requests_sent, 2);
+  assert.equal(record.active_request_id, done()[1].request_id);
+  for (const ms of [record.last_send_ago_ms, record.last_receive_ago_ms]) {
+    assert.ok(Number.isInteger(ms) && ms >= 0 && ms <= record.duration_ms);
+  }
+});
+
+test("idle upstream close reports both close codes without recording free-form reasons or failing a completed request", async t => {
+  const { connect, peers, done, records } = await setup(t);
+  const client = await connect();
+  send(client, request);
+  await read(peers[0]);
+  send(peers[0], completed("resp_a"));
+  await read(client);
+  const closed = once(client, "close");
+  peers[0].close(1001, "Idle timeout: PRIVATE");
+  await closed;
+  const record = await closedRecord(t, records, done()[0]);
+  assert.equal(record.trigger, "upstream_close");
+  assert.equal(record.active_request_id, null);
+  assert.deepEqual(record.upstream, { code: 1001, reason: "idle" });
+  assert.equal(record.client.code, 1000);
+  assert.deepEqual(done().map(r => r.outcome), ["completed"]);
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
 });
 
 test("upstream deadline and client cancellation release both ends and finish telemetry exactly once", async t => {
-  const { connect, peers, done } = await setup(t, { UPSTREAM_HEADERS_TIMEOUT_MS: "120" });
+  const { connect, peers, done, records } = await setup(t, { UPSTREAM_HEADERS_TIMEOUT_MS: "120" });
   const stalled = await connect();
   const closed = once(stalled, "close");
   send(stalled, request);
@@ -168,7 +203,14 @@ test("upstream deadline and client cancellation release both ends and finish tel
   send(cancelled, request);
   await read(peers[1]);
   const peerClosed = once(peers[1], "close");
-  cancelled.close();
+  cancelled.close(1000, "PRIVATE");
   await peerClosed;
   assert.deepEqual(done().map(d => d.outcome), ["transport_error", "client_disconnected"]);
+  const timeout = await closedRecord(t, records, done()[0]);
+  assert.equal(timeout.trigger, "upstream_headers_timeout");
+  assert.equal(timeout.last_receive_ago_ms, null);
+  const disconnect = await closedRecord(t, records, done()[1]);
+  assert.equal(disconnect.trigger, "client_close");
+  assert.deepEqual(disconnect.client, { code: 1000, reason: "other" });
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
 });

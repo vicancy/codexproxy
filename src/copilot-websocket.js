@@ -8,6 +8,17 @@ const endpoint = "/openai/v1/responses";
 const terminal = new Set(["response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"]);
 const supports = model => typeof model === "string" && /^gpt-(?!image-)/.test(model);
 
+// Close reasons are peer-controlled and can contain request data. Only log categories.
+function closeReason(reason) {
+  if (!reason?.length) return null;
+  const text = reason.toString();
+  if (/idle|inactiv/i.test(text)) return "idle";
+  if (/timeout|timed out/i.test(text)) return "timeout";
+  if (/connection limit|max(?:imum)? (?:duration|age|lifetime)/i.test(text)) return "connection_limit";
+  if (/shutdown|going away|restart/i.test(text)) return "shutdown";
+  return "other";
+}
+
 export function attachCopilotWebSocket(server, options) {
   const { config, copilotClient, logger } = options;
   const enabled = config.upstreamProvider === "github-copilot" && config.copilotTransport === "direct"
@@ -62,24 +73,52 @@ function relay(req, client, upstream, { config, logger, prepare }) {
   const connectionId = randomUUID();
   let model, previousId, active, timer, normalize;
   let sent = 0;
+  const opened = performance.now();
+  let lastSend, lastReceive, closing;
+
+  // Save the first observed cause before teardown of one socket closes the other.
+  function closingFrom(trigger) {
+    if (closing) return;
+    const now = performance.now();
+    closing = {
+      trigger, duration_ms: Math.round(now - opened), requests_sent: sent,
+      active_request_id: active?.requestId ?? null,
+      last_send_ago_ms: lastSend == null ? null : Math.round(now - lastSend),
+      last_receive_ago_ms: lastReceive == null ? null : Math.round(now - lastReceive)
+    };
+  }
+
+  for (const [side, socket] of [["client", client], ["upstream", upstream]]) {
+    socket.once("close", (code, reason) => {
+      closingFrom(side + "_close");
+      closing[side] = { code, reason: closeReason(reason) };
+      if (!closing.client || !closing.upstream) return;
+      try {
+        logger.info?.({ event: "websocket.closed", websocket: { connection_id: connectionId }, ...closing },
+          "websocket.closed");
+      } catch { /* Diagnostics must not interfere with connection cleanup. */ }
+    });
+  }
 
   function finish(outcome, error) {
     clearTimeout(timer);
     active?.finish(outcome, error);
     active = undefined;
   }
-  function fail(error) {
+  function fail(trigger, error) {
+    closingFrom(trigger);
     finish("transport_error", error);
     // Reconnection must start with a full request, never a detached delta.
     if (client.readyState === WebSocket.OPEN) client.close(1011, "Upstream disconnected");
     upstream.terminate();
   }
-  function deadline(ms) {
+  function deadline(ms, trigger) {
     clearTimeout(timer);
-    timer = setTimeout(() => fail(new Error("WebSocket timeout")), ms);
+    timer = setTimeout(() => fail(trigger, new Error("WebSocket timeout")), ms);
     timer.unref();
   }
   function reject(status, code, message) {
+    closingFrom(code);
     active?.localStatus(status);
     finish("request_error");
     if (client.readyState !== WebSocket.OPEN) return;
@@ -87,14 +126,17 @@ function relay(req, client, upstream, { config, logger, prepare }) {
     client.close(1008, code);
   }
 
-  client.on("error", () => client.terminate());
+  client.on("error", () => {
+    closingFrom("client_error");
+    client.terminate();
+  });
   client.on("close", () => {
     finish("client_disconnected");
     upstream.terminate();
   });
-  upstream.on("error", fail);
+  upstream.on("error", error => fail("upstream_error", error));
   upstream.on("close", () => {
-    if (active) fail();
+    if (active) fail("upstream_close");
     else if (client.readyState === WebSocket.OPEN) client.close(1000);
   });
 
@@ -143,15 +185,17 @@ function relay(req, client, upstream, { config, logger, prepare }) {
       previousId = undefined;
       sent++;
       telemetry.stage("upstream_headers");
-      deadline(config.upstreamHeadersTimeoutMs);
-      upstream.send(frame, error => { if (error) fail(error); });
+      deadline(config.upstreamHeadersTimeoutMs, "upstream_headers_timeout");
+      lastSend = performance.now();
+      upstream.send(frame, error => { if (error) fail("upstream_send_error", error); });
     } catch (error) {
       if (error.statusCode === 400) return reject(400, "invalid_request", error.message);
-      fail(error);
+      fail("request_error", error);
     }
   });
 
   upstream.on("message", data => {
+    lastReceive = performance.now();
     if (!active || client.readyState !== WebSocket.OPEN) return;
     try {
       const event = JSON.parse(data.toString());
@@ -160,7 +204,7 @@ function relay(req, client, upstream, { config, logger, prepare }) {
       const changed = normalize(event);
       // ws delivers text frames as Buffers, so explicitly forward text.
       client.send(changed ? JSON.stringify(event) : data, { binary: false }, error => {
-        if (error) fail(error);
+        if (error) fail("client_send_error", error);
         else if (!client.bufferedAmount) upstream.resume();
       });
       if (client.bufferedAmount) upstream.pause();
@@ -168,10 +212,10 @@ function relay(req, client, upstream, { config, logger, prepare }) {
         if (event.type === "response.completed") previousId = event.response?.id;
         finish();
       } else {
-        deadline(config.upstreamBodyTimeoutMs);
+        deadline(config.upstreamBodyTimeoutMs, "upstream_body_timeout");
       }
     } catch (error) {
-      fail(error);
+      fail("response_error", error);
     }
   });
 }
