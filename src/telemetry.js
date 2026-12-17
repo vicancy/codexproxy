@@ -71,6 +71,55 @@ function summarizeTypedItems(items) {
   };
 }
 
+const TOOL_DESCRIPTION_LIMIT = 1024 * 1024;
+
+function countCodePoints(value) {
+  let count = 0;
+  for (const _ of value) count++;
+  return count;
+}
+
+function summarizeToolDefinitions(tools) {
+  let descriptionCount = 0, descriptionCodePoints = 0, descriptionBytes = 0;
+  let maxDescriptionCodePoints = 0, maxDescriptionBytes = 0, maxDescriptionPath = null;
+  let overDescriptionLimit = 0, visited = 0;
+  const visit = (tool, path) => {
+    if (!tool || typeof tool !== "object" || Array.isArray(tool) || visited >= 4096) return;
+    visited++;
+    const definition = tool.function && typeof tool.function === "object" && !Array.isArray(tool.function)
+      ? tool.function : tool;
+    if (typeof definition.description === "string") {
+      const codePoints = countCodePoints(definition.description);
+      const bytes = Buffer.byteLength(definition.description);
+      descriptionCount++;
+      descriptionCodePoints += codePoints;
+      descriptionBytes += bytes;
+      if (codePoints > TOOL_DESCRIPTION_LIMIT) overDescriptionLimit++;
+      if (codePoints > maxDescriptionCodePoints ||
+          codePoints === maxDescriptionCodePoints && bytes > maxDescriptionBytes) {
+        maxDescriptionCodePoints = codePoints;
+        maxDescriptionBytes = bytes;
+        maxDescriptionPath = `${path}${definition === tool ? "" : ".function"}.description`;
+      }
+    }
+    if (Array.isArray(tool.tools)) {
+      tool.tools.forEach((nested, index) => visit(nested, `${path}.tools[${index}]`));
+    }
+  };
+  tools.forEach((tool, index) => visit(tool, `tools[${index}]`));
+  return {
+    serialized_bytes: Buffer.byteLength(JSON.stringify(tools)),
+    description_count: descriptionCount,
+    description_code_points: descriptionCodePoints,
+    description_bytes: descriptionBytes,
+    max_description_code_points: maxDescriptionCodePoints,
+    max_description_bytes: maxDescriptionBytes,
+    max_description_path: maxDescriptionPath,
+    descriptions_over_limit: overDescriptionLimit,
+    definitions_visited: visited
+  };
+}
+
 function summarizeRequestShape(payload) {
   const fields = payload && typeof payload === "object" && !Array.isArray(payload) ? Object.keys(payload) : [];
   const input = Array.isArray(payload?.input) ? payload.input
@@ -81,7 +130,7 @@ function summarizeRequestShape(payload) {
     top_level_fields: fields.filter(key => /^[\w.-]{1,80}$/.test(key)).sort().slice(0, 64),
     input_kind: typeof payload?.input === "string" ? "string" : input ? "array" : "other",
     ...(input ? { input: summarizeTypedItems(input), content_parts: summarizeTypedItems(contentParts) } : {}),
-    ...(tools ? { tools: summarizeTypedItems(tools) } : {}),
+    ...(tools ? { tools: { ...summarizeTypedItems(tools), ...summarizeToolDefinitions(tools) } } : {}),
     ...(payload?.reasoning && typeof payload.reasoning === "object" && !Array.isArray(payload.reasoning)
       ? { reasoning_fields: Object.keys(payload.reasoning).filter(key => /^[\w.-]{1,80}$/.test(key)).sort().slice(0, 32) }
       : {})

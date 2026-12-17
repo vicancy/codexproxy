@@ -125,6 +125,40 @@ test("Copilot 400 diagnostics log request structure without request values", () 
   assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
 });
 
+test("tool diagnostics log bounded description sizes before and after adaptation without values", () => {
+  const { telemetry, records } = local({ provider: "github-copilot" });
+  const originalDescription = `PRIVATE ${"a".repeat(1_048_569)}`;
+  const forwardedDescription = `PRIVATE ${"😀".repeat(20)}`;
+  telemetry.requestPayload({
+    model: "gemini-test",
+    input: "PRIVATE PROMPT",
+    tools: [{ type: "custom", name: "PRIVATE TOOL", description: originalDescription },
+      { type: "namespace", name: "PRIVATE NAMESPACE", tools: [
+        { type: "function", name: "PRIVATE NESTED", description: "PRIVATE NESTED DESCRIPTION", parameters: {} }
+      ] }]
+  }, 1000);
+  telemetry.forwardedPayload({
+    model: "gemini-test",
+    messages: [{ role: "user", content: "PRIVATE PROMPT" }],
+    tools: [{ type: "function", function: { name: "PRIVATE HASHED TOOL", description: forwardedDescription, parameters: {} } }]
+  }, 500);
+  telemetry.prepared();
+  telemetry.headers(400, { "content-type": "application/json" });
+  telemetry.finish();
+
+  const prepared = records.find(record => record.event === "request.prepared");
+  assert.equal(prepared.request_shape.tools.description_count, 2);
+  assert.equal(prepared.request_shape.tools.max_description_code_points, 1_048_577);
+  assert.equal(prepared.request_shape.tools.max_description_path, "tools[0].description");
+  assert.equal(prepared.request_shape.tools.descriptions_over_limit, 1);
+  assert.equal(prepared.forwarded_shape.tools.description_count, 1);
+  assert.equal(prepared.forwarded_shape.tools.max_description_code_points, 28);
+  assert.equal(prepared.forwarded_shape.tools.max_description_bytes, Buffer.byteLength(forwardedDescription));
+  assert.equal(prepared.forwarded_shape.tools.max_description_path, "tools[0].function.description");
+  assert.ok(prepared.request_shape.tools.serialized_bytes > prepared.request_shape.tools.description_bytes);
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE|😀/);
+});
+
 test("fragmented CRLF SSE preserves token subsets, error privacy and one completion", () => {
   const { telemetry, records } = local();
   telemetry.requestPayload({ model: "gpt-6-astra", input: "PRIVATE PROMPT", stream: true, reasoning: { effort: "ultra" }, max_output_tokens: 4000, tools: [{ description: "PRIVATE TOOL" }] }, 500);
